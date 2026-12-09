@@ -60,4 +60,4 @@ jobs:
         run: |
           test "$TAG" = "v$(jq -r .version plugin.json)"
           gh release create "$TAG" dist/*.tar.gz dist/*.sha256 --verify-tag --latest \
-            --title "Bark 账号与额度告警 $TAG" --notes "请按 Codex Proxy RS 宿主平台选择安装包，并用同名 .sha256 文件核对摘要。"
+            --title "Bark 账号与额度告警 $TAG" --notes-file release/notes.md

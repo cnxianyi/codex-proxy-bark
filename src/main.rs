@@ -1,6 +1,8 @@
 mod alerts;
 mod bark;
 mod monitor;
+mod template;
+mod thresholds;
 
 use gateway_plugin_sdk::{
     Manifest,
@@ -26,7 +28,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let config = Arc::new(bark::Config::parse(hello.configuration.clone())?);
     let cursor = Arc::new(Mutex::new(None));
+    let legacy_threshold = config.thresholds.legacy;
     let plugin = PluginBuilder::from_manifest(manifest)?
+        .on(methods::STATE_MIGRATE, move |call| async move {
+            Ok(TypedReply::new(alerts::migrate(
+                call.request,
+                legacy_threshold,
+            )?))
+        })?
         .on(methods::RECONCILE, move |call| {
             let config = Arc::clone(&config);
             let cursor = Arc::clone(&cursor);

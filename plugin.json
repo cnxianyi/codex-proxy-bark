@@ -3,7 +3,7 @@
   "publisher": "cnxianyi",
   "name": "bark-alerts",
   "displayName": "Bark 账号与额度告警",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "账号停用、凭据异常或额度达到阈值时，通过 Bark 推送通知。",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.63.0, <4.0.0" },
@@ -18,20 +18,30 @@
     "properties": {
       "device_key": { "type": "string", "title": "Bark 设备 Key", "description": "Bark 首页推送地址中紧跟域名的设备密钥。", "minLength": 1, "maxLength": 256, "pattern": "^\\S+$" },
       "endpoint": { "type": "string", "title": "Bark 推送接口", "description": "自建服务请填写完整的 /push 地址。", "default": "https://api.day.app/push", "pattern": "^https?://", "maxLength": 2048 },
-      "threshold": { "type": "integer", "title": "额度已用百分比", "default": 90, "minimum": 1, "maximum": 100 },
+      "threshold": { "type": "integer", "title": "基础阈值（已用 %）", "description": "至少保留这一档，可填写 1 至 100 的整数。", "default": 90, "minimum": 1, "maximum": 100 },
+      "additional_thresholds": {"type": "string", "title": "额外阈值（已用 %）", "description": "例如基础阈值填 50，这里填 80,95。删空后只使用基础阈值。", "pattern": "^\\s*(?:(?:[1-9][0-9]?|100)(?:\\s*[,，]\\s*(?:[1-9][0-9]?|100))*)?\\s*$", "maxLength": 512},
+      "five_hour_thresholds": {"type": "string", "title": "5 小时额度独立阈值", "description": "例如 50,80。留空使用基础及额外阈值。", "pattern": "^\\s*(?:(?:[1-9][0-9]?|100)(?:\\s*[,，]\\s*(?:[1-9][0-9]?|100))*)?\\s*$", "maxLength": 512},
+      "weekly_thresholds": {"type": "string", "title": "周额度独立阈值", "description": "例如 70,90。留空使用基础及额外阈值。", "pattern": "^\\s*(?:(?:[1-9][0-9]?|100)(?:\\s*[,，]\\s*(?:[1-9][0-9]?|100))*)?\\s*$", "maxLength": 512},
+      "body_template": {"type": "string", "title": "通知正文模板", "description": "使用 {account_name} 和 {content}，可选 {provider}。输入 \\n 换行。", "default": "{account_name}\\n{content}", "maxLength": 512, "pattern": "^(?=[\\s\\S]*\\{account_name\\})(?=[\\s\\S]*\\{content\\})(?:[^{}]|\\{(?:account_name|content|provider)\\})+$"},
       "account_alerts": { "type": "boolean", "title": "推送账号状态变化", "default": true },
       "quota_alerts": { "type": "boolean", "title": "推送额度告警", "default": true }
     }
   },
   "state": [{
-    "namespace": "alerts", "schemaVersion": 1,
+    "namespace": "alerts", "schemaVersion": 2,
     "schema": {
       "type": "object", "additionalProperties": false, "required": ["status", "windows"],
       "properties": {
         "status": { "type": ["string", "null"] },
-        "windows": { "type": "object", "additionalProperties": { "type": ["integer", "null"] } }
+        "windows": { "type": "object", "additionalProperties": {
+          "type": "object", "additionalProperties": false, "required": ["reset_at_ms", "observed_at_ms", "notified"],
+          "properties": {
+            "reset_at_ms": { "type": ["integer", "null"] }, "observed_at_ms": { "type": ["integer", "null"] },
+            "notified": { "type": "array", "maxItems": 100, "uniqueItems": true, "items": { "type": "integer", "minimum": 1, "maximum": 100 } }
+          }
+        } }
       }
     },
-    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 65536, "migratesFrom": []
+    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 65536, "migratesFrom": [1]
   }]
 }

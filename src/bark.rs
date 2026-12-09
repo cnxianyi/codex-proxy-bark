@@ -6,23 +6,34 @@ use url::Url;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+struct Settings {
     device_key: String,
     #[serde(default = "default_endpoint")]
     endpoint: String,
-    #[serde(default = "default_threshold")]
-    pub threshold: u8,
+    #[serde(default = "default_body_template")]
+    body_template: String,
+    #[serde(flatten)]
+    levels: crate::thresholds::Fields,
     #[serde(default = "enabled")]
-    pub account_alerts: bool,
+    account_alerts: bool,
     #[serde(default = "enabled")]
-    pub quota_alerts: bool,
+    quota_alerts: bool,
 }
 
 fn default_endpoint() -> String {
     "https://api.day.app/push".into()
 }
-const fn default_threshold() -> u8 {
-    90
+fn default_body_template() -> String {
+    "{account_name}\n{content}".into()
+}
+
+pub struct Config {
+    device_key: String,
+    endpoint: String,
+    pub thresholds: crate::thresholds::Thresholds,
+    pub template: crate::template::Template,
+    pub account_alerts: bool,
+    pub quota_alerts: bool,
 }
 const fn enabled() -> bool {
     true
@@ -32,7 +43,7 @@ impl Config {
     pub fn parse(value: Value) -> Result<Self, Error> {
         let bad_config = || Error::new(ErrorKind::InvalidInput, "Bark 插件配置无效");
         // serde 的错误文本可能包含输入值。
-        let config: Self = serde_json::from_value(value).map_err(|_| bad_config())?;
+        let config: Settings = serde_json::from_value(value).map_err(|_| bad_config())?;
         let url = Url::parse(&config.endpoint).map_err(|_| bad_config())?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host().is_none()
@@ -45,11 +56,17 @@ impl Config {
                 .device_key
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control())
-            || !(1..=100).contains(&config.threshold)
         {
             return Err(bad_config());
         }
-        Ok(config)
+        Ok(Self {
+            device_key: config.device_key,
+            endpoint: config.endpoint,
+            account_alerts: config.account_alerts,
+            quota_alerts: config.quota_alerts,
+            thresholds: config.levels.try_into()?,
+            template: crate::template::Template::parse(&config.body_template)?,
+        })
     }
 
     pub async fn send(&self, host: &HostClient, body: &str) -> Result<(), PluginFault> {
@@ -92,5 +109,48 @@ impl Config {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_inherit_shared_levels_or_use_their_override() {
+        let config = Config::parse(json!({"device_key":"test", "threshold":50,
+            "additional_thresholds":"95, 80，50,80", "weekly_thresholds":"70, 90"}))
+        .unwrap();
+        assert_eq!(config.thresholds.for_window(Some(18_000)), &[50, 80, 95]);
+        assert_eq!(config.thresholds.for_window(Some(604_800)), &[70, 90]);
+        let config = Config::parse(
+            json!({"device_key":"test", "threshold":50, "five_hour_thresholds":"80"}),
+        )
+        .unwrap();
+        assert_eq!(config.thresholds.for_window(Some(18_000)), &[80]);
+        assert_eq!(config.thresholds.for_window(None), &[50]);
+    }
+
+    #[test]
+    fn removal_always_leaves_a_valid_base_level() {
+        for text in ["100,0", "50,,80", "-4", "2.5", "101", "xx", "+50", "050"] {
+            assert!(
+                Config::parse(json!({"device_key":"test","additional_thresholds":text})).is_err()
+            );
+        }
+        assert!(Config::parse(json!({"device_key":"test","threshold":0})).is_err());
+        let config = Config::parse(
+            json!({"device_key":"test","additional_thresholds":"", "weekly_thresholds":""}),
+        )
+        .unwrap();
+        assert_eq!(config.thresholds.for_window(Some(604_800)), &[90]);
+    }
+
+    #[test]
+    fn rejects_invalid_template_and_misspelled_configuration() {
+        assert!(
+            Config::parse(json!({"device_key":"test","body_template":"{account_name}"})).is_err()
+        );
+        assert!(Config::parse(json!({"device_key":"test","week_thresholds":"85"})).is_err());
     }
 }

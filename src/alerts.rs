@@ -1,16 +1,30 @@
-use gateway_plugin_sdk::call::{data::QuotaFacts, host::AuthRuntimeAccount};
+use gateway_plugin_sdk::{
+    ErrorCode, PluginFault,
+    call::{
+        data::QuotaWindowDetails,
+        host::{
+            AuthRuntimeAccount, StateMigrationChange, StateMigrationRequest, StateMigrationResult,
+        },
+    },
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// 每个账号只保存已确认的状态和处于告警中的窗口。
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 pub struct Snapshot {
     status: Option<String>,
-    windows: BTreeMap<String, Option<i64>>,
+    pub windows: BTreeMap<String, Window>,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+pub struct Window {
+    reset_at_ms: Option<i64>,
+    observed_at_ms: Option<i64>,
+    pub notified: BTreeSet<u8>,
 }
 
 impl Snapshot {
-    pub fn account(&mut self, account: &AuthRuntimeAccount, messages: &mut Vec<String>) {
+    pub fn account(&mut self, account: &AuthRuntimeAccount) -> Option<&'static str> {
         let status = if account.enabled {
             &account.credential_state
         } else {
@@ -22,126 +36,150 @@ impl Snapshot {
             "banned" => "账号已被封禁",
             "invalid" => "账号凭据无效",
             "ready" => "账号已就绪",
-            _ => return, // 未知状态不能作为恢复的依据。
+            _ => return None,
         };
         if self.status.as_deref() == Some(status) {
-            return;
+            return None;
         }
-        if self.status.is_some() || status != "ready" {
-            messages.push(label.into());
-        }
+        let notify = self.status.is_some() || status != "ready";
         self.status = Some(status.to_owned());
+        notify.then_some(label)
     }
+}
 
-    pub fn quota(
-        &mut self,
-        quota: &QuotaFacts,
-        threshold: u8,
-        now_ms: i64,
-        messages: &mut Vec<String>,
-    ) {
-        let Some(observed) = quota.observed_at_ms else {
-            return;
-        };
-        for window in &quota.windows {
-            let Some(used) = window.used_percent else {
-                continue;
-            };
-            if observed > now_ms
-                || window.reset_at_ms.is_some_and(|end| end <= now_ms)
-                || (window.reset_at_ms.is_none() && now_ms.saturating_sub(observed) > 86_400_000)
-            {
-                continue;
-            }
-            if used < f64::from(threshold) {
-                self.windows.remove(&window.key);
-                continue;
-            }
-            let previous = self.windows.get(&window.key);
-            // Provider 可能微调预计重置时间。只有观测时间已跨过上次重置点才算新周期。
-            if previous.is_none()
-                || previous
-                    .copied()
-                    .flatten()
-                    .is_some_and(|end| observed >= end)
-            {
-                messages.push(format!(
-                    "{} 额度已用 {used:.1}%（阈值 {threshold}%）",
-                    window.key
-                ));
-            }
-            let end = window
-                .reset_at_ms
-                .or_else(|| previous.copied().flatten().filter(|end| *end > observed));
-            self.windows.insert(window.key.clone(), end);
+impl Window {
+    /// 缺少重置信息时，仅用更新且有效的低读数重新布防。
+    pub fn observe(&mut self, fact: &QuotaWindowDetails, observed: i64, now: i64) -> Option<f64> {
+        let used = fact.used_percent?;
+        if !(0.0..=100.0).contains(&used)
+            || observed > now
+            || self.observed_at_ms.is_some_and(|last| observed < last)
+        {
+            return None;
         }
+        let max_age_seconds = fact.window_seconds.unwrap_or(86_400).clamp(1, 86_400) as i64;
+        if fact.reset_at_ms.is_some_and(|end| end <= now)
+            || self
+                .reset_at_ms
+                .is_some_and(|end| observed < end && end <= now)
+            || (fact.reset_at_ms.is_none() && now.saturating_sub(observed) > max_age_seconds * 1000)
+        {
+            return None;
+        }
+        if self.reset_at_ms.is_some_and(|end| observed >= end) {
+            self.notified.clear();
+            self.reset_at_ms = None;
+        }
+        self.reset_at_ms = fact.reset_at_ms.or(self.reset_at_ms);
+        if self.reset_at_ms.is_none() && self.observed_at_ms.is_none_or(|last| observed > last) {
+            self.notified.retain(|level| used >= f64::from(*level));
+        }
+        self.observed_at_ms = Some(observed);
+        Some(used)
     }
+}
+
+pub fn quota_message(fact: &QuotaWindowDetails, used: f64, level: u8) -> String {
+    let label = if fact.label.is_empty() {
+        &fact.key
+    } else {
+        &fact.label
+    };
+    let limit = fact.limit_name.as_deref().filter(|name| !name.is_empty());
+    match limit {
+        Some(name) => format!("{name} · {label}已用 {used:.1}%（达到 {level}%）"),
+        None => format!("{label}已用 {used:.1}%（达到 {level}%）"),
+    }
+}
+
+pub fn migrate(
+    request: StateMigrationRequest,
+    old_level: u8,
+) -> Result<StateMigrationResult, PluginFault> {
+    #[derive(Deserialize)]
+    struct Previous {
+        status: Option<String>,
+        windows: BTreeMap<String, Option<i64>>,
+    }
+    let invalid = || PluginFault::new(ErrorCode::InvalidInput, "无法迁移 Bark 告警记录");
+    if request.namespace != "alerts"
+        || request.from_schema_version != 1
+        || request.to_schema_version != 2
+    {
+        return Err(invalid());
+    }
+    let mut changes = Vec::with_capacity(request.records.len());
+    for record in request.records {
+        let old: Previous = serde_json::from_value(record.value).map_err(|_| invalid())?;
+        let windows = old
+            .windows
+            .into_iter()
+            .map(|(key, reset_at_ms)| {
+                (
+                    key,
+                    Window {
+                        reset_at_ms,
+                        observed_at_ms: None,
+                        notified: BTreeSet::from([old_level]),
+                    },
+                )
+            })
+            .collect();
+        let value = serde_json::to_value(Snapshot {
+            status: old.status,
+            windows,
+        })
+        .map_err(|_| invalid())?;
+        changes.push(StateMigrationChange::Replace {
+            key: record.key,
+            value,
+        });
+    }
+    Ok(StateMigrationResult { changes })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gateway_plugin_sdk::call::data::QuotaWindowFacts;
+    use serde_json::json;
 
-    fn observe(
-        state: &mut Snapshot,
-        observed: Option<i64>,
-        reset: Option<i64>,
-        used: Option<f64>,
-        now: i64,
-    ) -> usize {
-        let quota = QuotaFacts {
-            schema_version: 1,
-            account_id: "a".into(),
-            observed_at_ms: observed,
-            windows: vec![QuotaWindowFacts {
-                key: "5h".into(),
-                used_percent: used,
-                reset_at_ms: reset,
-                window_seconds: Some(18000),
-            }],
-        };
-        let mut alerts = vec![];
-        state.quota(&quota, 90, now, &mut alerts);
-        alerts.len()
+    fn fact(used: Option<f64>, end: Option<i64>) -> QuotaWindowDetails {
+        serde_json::from_value(json!({
+            "key":"codex:18000s", "label":"5小时额度", "group":"shortTerm",
+            "used_percent":used, "reset_at_ms":end, "window_seconds":18000, "limit_reached":false
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn threshold_rearms_after_a_valid_low_reading() {
-        let mut state = Snapshot::default();
-        let alerts: Vec<_> = [
-            Some(89.0),
-            Some(90.0),
-            None,
-            Some(99.0),
-            Some(3.0),
-            Some(92.0),
-        ]
-        .into_iter()
-        .map(|used| observe(&mut state, Some(10), Some(200), used, 11))
-        .collect();
-        assert_eq!(alerts, [0, 1, 0, 0, 0, 1]);
-    }
-
-    #[test]
-    fn adjusted_reset_time_does_not_duplicate_a_window() {
-        let mut state = Snapshot::default();
-        assert_eq!(observe(&mut state, Some(10), Some(100), Some(91.0), 10), 1);
-        assert_eq!(observe(&mut state, Some(20), Some(101), Some(92.0), 20), 0);
-        assert_eq!(observe(&mut state, Some(101), None, Some(95.0), 101), 1);
-        assert_eq!(observe(&mut state, Some(101), None, Some(95.0), 102), 0);
-    }
-
-    #[test]
-    fn stale_or_unknown_quota_does_not_clear_an_alert() {
-        let mut state = Snapshot::default();
-        observe(&mut state, Some(1), None, Some(92.0), 2);
-        for (at, end) in [(None, None), (Some(1), None), (Some(1), Some(99))] {
-            observe(&mut state, at, end, Some(0.0), 90_000_000);
-        }
+    fn known_cycle_survives_dips_drift_and_old_samples() {
+        let mut window = Window::default();
+        window.observe(&fact(Some(85.0), Some(100)), 10, 10);
+        window.notified.extend([50, 80]);
+        window.observe(&fact(Some(5.0), Some(102)), 15, 16);
+        window.observe(&fact(Some(1.0), None), 12, 16);
+        assert_eq!(window.notified, BTreeSet::from([50, 80]));
+        assert_eq!(window.observe(&fact(Some(85.0), None), 15, 110), None);
+        assert_eq!(window.observe(&fact(Some(85.0), Some(200)), 15, 110), None);
         assert_eq!(
-            observe(&mut state, Some(90_000_000), None, Some(95.0), 90_000_001),
-            0
+            window.observe(&fact(Some(85.0), Some(200)), 104, 110),
+            Some(85.0)
         );
+        assert!(window.notified.is_empty());
+        assert_eq!(window.observe(&fact(Some(10.0), Some(160)), 98, 110), None);
+        assert_eq!(window.reset_at_ms, Some(200));
+    }
+
+    #[test]
+    fn missing_reset_rearms_only_the_levels_with_a_new_valid_low_reading() {
+        let mut window = Window::default();
+        window.observe(&fact(Some(85.0), None), 5, 5);
+        window.notified.extend([50, 80]);
+        for (used, observed, now) in [(None, 6, 6), (Some(0.0), 7, 20_000_000), (Some(1.0), 4, 8)] {
+            assert_eq!(window.observe(&fact(used, None), observed, now), None);
+        }
+        assert_eq!(window.notified, BTreeSet::from([50, 80]));
+        window.observe(&fact(Some(55.0), None), 10, 10);
+        assert_eq!(window.notified, BTreeSet::from([50]));
     }
 }
