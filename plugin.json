@@ -1,0 +1,37 @@
+{
+  "manifestVersion": 2,
+  "publisher": "cnxianyi",
+  "name": "bark-alerts",
+  "displayName": "Bark 账号与额度告警",
+  "version": "0.1.0",
+  "description": "账号停用、凭据异常或额度达到阈值时，通过 Bark 推送通知。",
+  "license": "MIT",
+  "engines": { "codex-proxy-rs": ">=3.63.0, <4.0.0" },
+  "runtime": "trustedProcess",
+  "main": "bin/plugin",
+  "contributes": { "maintenance": { "version": 1 } },
+  "secretFields": ["device_key"],
+  "configurationSchema": {
+    "type": "object",
+    "required": ["device_key"],
+    "additionalProperties": false,
+    "properties": {
+      "device_key": { "type": "string", "title": "Bark 设备 Key", "description": "Bark 首页推送地址中紧跟域名的设备密钥。", "minLength": 1, "maxLength": 256, "pattern": "^\\S+$" },
+      "endpoint": { "type": "string", "title": "Bark 推送接口", "description": "自建服务请填写完整的 /push 地址。", "default": "https://api.day.app/push", "pattern": "^https?://", "maxLength": 2048 },
+      "threshold": { "type": "integer", "title": "额度已用百分比", "default": 90, "minimum": 1, "maximum": 100 },
+      "account_alerts": { "type": "boolean", "title": "推送账号状态变化", "default": true },
+      "quota_alerts": { "type": "boolean", "title": "推送额度告警", "default": true }
+    }
+  },
+  "state": [{
+    "namespace": "alerts", "schemaVersion": 1,
+    "schema": {
+      "type": "object", "additionalProperties": false, "required": ["status", "windows"],
+      "properties": {
+        "status": { "type": ["string", "null"] },
+        "windows": { "type": "object", "additionalProperties": { "type": ["integer", "null"] } }
+      }
+    },
+    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 65536, "migratesFrom": []
+  }]
+}
