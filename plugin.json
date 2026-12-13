@@ -3,8 +3,8 @@
   "publisher": "cnxianyi",
   "name": "bark-alerts",
   "displayName": "Bark 账号与额度告警",
-  "version": "0.3.0",
-  "description": "通过 Bark 推送账号状态、额度阈值、集中报错和账号错误保护通知。",
+  "version": "0.4.0",
+  "description": "通过 Bark 推送账号池不足、批量异常、额度消耗与恢复、集中报错及错误保护通知。",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.63.0, <4.0.0" },
   "runtime": "trustedProcess",
@@ -26,25 +26,46 @@
       "account_alerts": { "type": "boolean", "title": "推送账号状态变化", "default": true },
       "quota_alerts": { "type": "boolean", "title": "推送额度告警", "default": true },
       "error_alerts": { "type": "boolean", "title": "报错监控", "description": "监控范围内最近 60 秒超过 5 个请求报错时通知一次，降至 5 个或以下后可再次触发。", "default": false },
-      "protection_alerts": { "type": "boolean", "title": "错误保护通知", "description": "宿主的账号错误保护触发后，推送账号名称及命中的规则。每次保护只提醒一次。", "default": false }
+      "protection_alerts": { "type": "boolean", "title": "错误保护通知", "description": "宿主的账号错误保护触发后，推送账号名称及命中的规则。每次保护只提醒一次。", "default": false },
+      "protection_recovery_alerts": { "type": "boolean", "title": "错误保护解除通知", "description": "确认保护解除后，推送原规则、观察时长及账号当前状态。", "default": false },
+      "pool_alerts": { "type": "boolean", "title": "账号池可用数量告警", "description": "按平台及启用的分组分别统计。可用账号归零时直接推送。", "default": false },
+      "pool_thresholds": { "type": "string", "title": "剩余账号数阈值", "description": "可用数量下降到指定档位时提醒，例如 5,3,1。自动包含归零告警。", "default": "5,3,1", "maxLength": 512, "pattern": "^\\s*(?:[1-9][0-9]{0,3}|10000)(?:\\s*[,，]\\s*(?:[1-9][0-9]{0,3}|10000))*\\s*$" },
+      "pool_model": { "type": "string", "title": "账号池监控模型", "description": "可选。填写上游模型 ID 后，结合模型权限及该模型限流统计。", "maxLength": 256, "pattern": "^(?:\\S(?:.*\\S)?)?$" },
+      "five_hour_recovery_alerts": { "type": "boolean", "title": "5 小时额度恢复通知", "default": false },
+      "weekly_recovery_alerts": { "type": "boolean", "title": "周额度恢复通知", "default": false },
+      "consumption_alerts": { "type": "boolean", "title": "异常额度消耗预警", "default": false },
+      "consumption_minutes": { "type": "integer", "title": "消耗统计时长（分钟）", "default": 10, "minimum": 1, "maximum": 60 },
+      "consumption_percent": { "type": "integer", "title": "用量增幅阈值（百分点）", "description": "例如设为 20，已用从 32% 增至 53% 时触发。", "default": 20, "minimum": 1, "maximum": 99 },
+      "batch_alerts": { "type": "boolean", "title": "批量账号异常告警", "description": "监控新出现凭据失效、过期或封禁的不同账号数。", "default": false },
+      "batch_minutes": { "type": "integer", "title": "批量异常统计时长（分钟）", "default": 5, "minimum": 1, "maximum": 60 },
+      "batch_threshold": { "type": "integer", "title": "批量异常账号数阈值", "description": "超过才告警。设为 3 时，第 4 个不同账号出现异常即触发。", "default": 3, "minimum": 1, "maximum": 100 },
+      "merge_notifications": { "type": "boolean", "title": "合并通知与防轰炸", "description": "普通通知在巡检结束时合并发送。账号池归零时立即发送。", "default": false },
+      "cooldown_minutes": { "type": "integer", "title": "同类通知冷却时间（分钟）", "description": "启用合并后生效。设置为 0 时仅合并。", "default": 10, "minimum": 0, "maximum": 1440 }
     }
   },
   "state": [{
-    "namespace": "alerts", "schemaVersion": 2,
+    "namespace": "alerts", "schemaVersion": 3,
     "schema": {
       "type": "object", "additionalProperties": false, "required": ["status", "windows"],
       "properties": {
         "status": { "type": ["string", "null"] },
         "windows": { "type": "object", "additionalProperties": {
-          "type": "object", "additionalProperties": false, "required": ["reset_at_ms", "observed_at_ms", "notified"],
+          "type": "object", "additionalProperties": false, "required": ["reset_at_ms", "observed_at_ms", "notified", "activity"],
           "properties": {
             "reset_at_ms": { "type": ["integer", "null"] }, "observed_at_ms": { "type": ["integer", "null"] },
-            "notified": { "type": "array", "maxItems": 100, "uniqueItems": true, "items": { "type": "integer", "minimum": 1, "maximum": 100 } }
+            "notified": { "type": "array", "maxItems": 100, "uniqueItems": true, "items": { "type": "integer", "minimum": 1, "maximum": 100 } },
+            "activity": { "type": "object", "additionalProperties": false, "required": ["last_used", "exhausted", "lows", "plan"],
+              "properties": {
+                "last_used": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                "exhausted": { "type": "boolean" }, "plan": { "type": ["string", "null"] },
+                "lows": { "type": "array", "maxItems": 128, "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } } }
+              }
+            }
           }
         } }
       }
     },
-    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 65536, "migratesFrom": [1]
+    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [1, 2]
   }, {
     "namespace": "errors", "schemaVersion": 1,
     "schema": {
@@ -67,14 +88,42 @@
     },
     "maximumRecords": 1, "maximumBytes": 32768, "maximumValueBytes": 32768
   }, {
-    "namespace": "protection", "schemaVersion": 1,
+    "namespace": "protection", "schemaVersion": 2, "migratesFrom": [1],
     "schema": {
-      "type": "object", "additionalProperties": false, "required": ["rules", "until"],
+      "type": "object", "additionalProperties": false, "required": ["rules", "until", "names", "since_ms"],
       "properties": {
         "rules": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
-        "until": { "type": ["string", "null"] }
+        "until": { "type": ["string", "null"] },
+        "names": { "type": "array", "items": { "type": "string" } },
+        "since_ms": { "type": ["integer", "null"] }
       }
     },
-    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 32768
+    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 65536
+  }, {
+    "namespace": "pools", "schemaVersion": 1,
+    "schema": { "type": "integer", "minimum": 0 },
+    "maximumRecords": 10000, "maximumBytes": 1048576, "maximumValueBytes": 64
+  }, {
+    "namespace": "providers", "schemaVersion": 1,
+    "schema": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "maximumRecords": 1, "maximumBytes": 32768, "maximumValueBytes": 32768
+  }, {
+    "namespace": "batch", "schemaVersion": 1,
+    "schema": { "type": "object", "required": ["active", "recent"], "additionalProperties": false,
+      "properties": {
+        "active": { "type": "array", "items": { "type": "string" } },
+        "recent": { "type": "object", "additionalProperties": { "type": "integer" } }
+      }
+    },
+    "maximumRecords": 1, "maximumBytes": 262144, "maximumValueBytes": 262144
+  }, {
+    "namespace": "delivery", "schemaVersion": 1,
+    "schema": { "type": "object", "required": ["pending", "sent"], "additionalProperties": false,
+      "properties": {
+        "pending": { "type": "array", "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } } },
+        "sent": { "type": "object", "additionalProperties": { "type": "integer" } }
+      }
+    },
+    "maximumRecords": 1, "maximumBytes": 262144, "maximumValueBytes": 262144
   }]
 }

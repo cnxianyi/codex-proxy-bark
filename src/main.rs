@@ -1,7 +1,12 @@
+mod activity;
+mod admin;
 mod alerts;
 mod bark;
+mod delivery;
+mod directory;
 mod errors;
 mod monitor;
+mod options;
 mod protection;
 mod state;
 mod template;
@@ -29,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(SessionError::Handshake.into());
     }
     let config = bark::Config::parse(hello.configuration.clone())?;
-    if config.error_alerts || config.protection_alerts {
+    if config.error_alerts || config.watch_protection() {
         session.set_call_budgets(CallBudgets::from([(Stage::Observation, 15_000)]))?;
     }
     let legacy_threshold = config.thresholds.legacy;

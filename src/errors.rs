@@ -106,7 +106,11 @@ impl Notice {
             content.push_str(&format!("，触发请求返回 HTTP {status}"));
         }
         config
-            .send(host, &config.template.render(&name, &content, &provider))
+            .notify(
+                host,
+                "request-errors",
+                &config.template.render(&name, &content, &provider),
+            )
             .await
     }
 }

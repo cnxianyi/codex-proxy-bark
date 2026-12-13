@@ -63,7 +63,7 @@ impl Template {
             });
         }
         if body.len() > 2048 {
-            body.truncate(body.floor_char_boundary(2048));
+            body.truncate(body.floor_char_boundary(2048 - '…'.len_utf8()));
             body.push('…');
         }
         body

@@ -1,4 +1,5 @@
 use crate::{
+    activity::Reading,
     alerts::{Snapshot, quota_message},
     bark::Config,
     errors::ErrorMonitor,
@@ -55,11 +56,13 @@ impl Monitor {
 
     pub async fn reconcile(&self, host: &HostClient) -> Result<(), PluginFault> {
         let mut cursor = self.cursor.lock().await;
-        let (retry, accounts) = tokio::join!(
+        let (retry, accounts, directory) = tokio::join!(
             self.errors.process(host, &self.config, None),
             scan(host, &self.config, &mut cursor, &self.protection),
+            crate::directory::scan(host, &self.config),
         );
-        retry.and(accounts)
+        let delivery = self.config.flush(host).await;
+        retry.and(accounts).and(directory).and(delivery)
     }
 }
 
@@ -73,7 +76,9 @@ async fn scan(
     cursor: &mut Option<String>,
     protection: &ProtectionMonitor,
 ) -> Result<(), PluginFault> {
-    if !config.account_alerts && !config.quota_alerts && !config.protection_alerts {
+    let watch_accounts =
+        config.account_alerts || config.quota_alerts || config.options.watch_activity();
+    if !watch_accounts && !config.watch_protection() {
         return Ok(());
     }
     let query = AuthListRequest {
@@ -97,14 +102,12 @@ async fn scan(
     for account in page.accounts {
         // 维护预算耗尽时，下轮从后续账号继续，慢账号不会饿死整个列表。
         *cursor = Some(account.account_id.clone());
-        if config.protection_alerts
+        if config.watch_protection()
             && let Err(error) = protection.check(host, config, &account.account_id).await
         {
             first_error.get_or_insert(error);
         }
-        if (config.account_alerts || config.quota_alerts)
-            && let Err(error) = inspect(host, config, &account).await
-        {
+        if watch_accounts && let Err(error) = inspect(host, config, &account).await {
             first_error.get_or_insert(error);
         }
     }
@@ -129,11 +132,13 @@ async fn inspect(
 
     if config.account_alerts {
         if let Some(message) = state.account(account) {
-            config.send(host, &render(message)).await?;
+            config
+                .notify(host, ("status", key, message), &render(message))
+                .await?;
         }
         saved.save(&state).await?;
     }
-    if !config.quota_alerts || !account.enabled {
+    if (!config.quota_alerts && !config.options.watch_activity()) || !account.enabled {
         return Ok(());
     }
     let quota = host
@@ -148,21 +153,47 @@ async fn inspect(
         return Ok(());
     };
     let now = i64::try_from(now_ms()?).map_err(|_| invalid())?;
-    for fact in quota.windows {
-        let mut window = state.windows.get(&fact.key).cloned().unwrap_or_default();
-        let Some(used) = window.observe(&fact, observed, now) else {
+    for fact in &quota.windows {
+        let previous = state.windows.get(&fact.key).cloned().unwrap_or_default();
+        let mut window = previous.clone();
+        let Some(used) = window.observe(fact, observed, now) else {
             continue;
         };
+        if config.options.watch_activity() {
+            let reading = Reading {
+                fact,
+                quota: &quota,
+                used,
+                at: observed,
+                now,
+            };
+            reading
+                .check(host, config, account, &previous, &mut window)
+                .await?;
+            state.windows.insert(fact.key.clone(), window.clone());
+            saved.save(&state).await?;
+        } else {
+            window.activity = Default::default();
+        }
+        if !config.quota_alerts {
+            continue;
+        }
         for &level in config.thresholds.for_window(fact.window_seconds) {
             if used >= f64::from(level) && window.notified.insert(level) {
-                let content = quota_message(&fact, used, level);
-                config.send(host, &render(&content)).await?;
+                let content = quota_message(fact, used, level);
+                config
+                    .notify(
+                        host,
+                        ("level", key, &fact.key, window.reset_at_ms, level),
+                        &render(&content),
+                    )
+                    .await?;
                 // 逐条确认。下一条推送失败时，本条已送达的档位仍能去重。
                 state.windows.insert(fact.key.clone(), window.clone());
                 saved.save(&state).await?;
             }
         }
-        state.windows.insert(fact.key, window);
+        state.windows.insert(fact.key.clone(), window);
     }
     saved.save(&state).await
 }

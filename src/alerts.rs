@@ -18,9 +18,11 @@ pub struct Snapshot {
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 pub struct Window {
-    reset_at_ms: Option<i64>,
-    observed_at_ms: Option<i64>,
+    pub reset_at_ms: Option<i64>,
+    pub observed_at_ms: Option<i64>,
     pub notified: BTreeSet<u8>,
+    #[serde(default)]
+    pub activity: crate::activity::Activity,
 }
 
 impl Snapshot {
@@ -79,7 +81,7 @@ impl Window {
     }
 }
 
-pub fn quota_message(fact: &QuotaWindowDetails, used: f64, level: u8) -> String {
+pub fn quota_label(fact: &QuotaWindowDetails) -> String {
     let label = if fact.label.is_empty() {
         &fact.key
     } else {
@@ -87,9 +89,13 @@ pub fn quota_message(fact: &QuotaWindowDetails, used: f64, level: u8) -> String 
     };
     let limit = fact.limit_name.as_deref().filter(|name| !name.is_empty());
     match limit {
-        Some(name) => format!("{name} · {label}已用 {used:.1}%（达到 {level}%）"),
-        None => format!("{label}已用 {used:.1}%（达到 {level}%）"),
+        Some(name) => format!("{name} · {label}"),
+        None => label.clone(),
     }
+}
+
+pub fn quota_message(fact: &QuotaWindowDetails, used: f64, level: u8) -> String {
+    format!("{}已用 {used:.1}%（达到 {level}%）", quota_label(fact))
 }
 
 pub fn migrate(
@@ -102,34 +108,42 @@ pub fn migrate(
         windows: BTreeMap<String, Option<i64>>,
     }
     let invalid = || PluginFault::new(ErrorCode::InvalidInput, "无法迁移 Bark 告警记录");
+    if request.namespace == "protection" {
+        return crate::protection::migrate(request);
+    }
     if request.namespace != "alerts"
-        || request.from_schema_version != 1
-        || request.to_schema_version != 2
+        || !matches!(request.from_schema_version, 1 | 2)
+        || request.to_schema_version != 3
     {
         return Err(invalid());
     }
     let mut changes = Vec::with_capacity(request.records.len());
     for record in request.records {
-        let old: Previous = serde_json::from_value(record.value).map_err(|_| invalid())?;
-        let windows = old
-            .windows
-            .into_iter()
-            .map(|(key, reset_at_ms)| {
-                (
-                    key,
-                    Window {
-                        reset_at_ms,
-                        observed_at_ms: None,
-                        notified: BTreeSet::from([old_level]),
-                    },
-                )
-            })
-            .collect();
-        let value = serde_json::to_value(Snapshot {
-            status: old.status,
-            windows,
-        })
-        .map_err(|_| invalid())?;
+        let snapshot: Snapshot = if request.from_schema_version == 2 {
+            serde_json::from_value(record.value).map_err(|_| invalid())?
+        } else {
+            let old: Previous = serde_json::from_value(record.value).map_err(|_| invalid())?;
+            let windows = old
+                .windows
+                .into_iter()
+                .map(|(key, reset_at_ms)| {
+                    (
+                        key,
+                        Window {
+                            reset_at_ms,
+                            observed_at_ms: None,
+                            notified: BTreeSet::from([old_level]),
+                            activity: Default::default(),
+                        },
+                    )
+                })
+                .collect();
+            Snapshot {
+                status: old.status,
+                windows,
+            }
+        };
+        let value = serde_json::to_value(snapshot).map_err(|_| invalid())?;
         changes.push(StateMigrationChange::Replace {
             key: record.key,
             value,

@@ -14,6 +14,8 @@ struct Settings {
     body_template: String,
     #[serde(flatten)]
     levels: crate::thresholds::Fields,
+    #[serde(flatten)]
+    options: crate::options::Options,
     #[serde(default = "enabled")]
     account_alerts: bool,
     #[serde(default = "enabled")]
@@ -40,6 +42,8 @@ pub struct Config {
     pub quota_alerts: bool,
     pub error_alerts: bool,
     pub protection_alerts: bool,
+    pub options: crate::options::Options,
+    pub delivery: crate::delivery::Delivery,
 }
 const fn enabled() -> bool {
     true
@@ -65,6 +69,7 @@ impl Config {
         {
             return Err(bad_config());
         }
+        config.options.validate()?;
         Ok(Self {
             device_key: config.device_key,
             endpoint: config.endpoint,
@@ -72,12 +77,18 @@ impl Config {
             quota_alerts: config.quota_alerts,
             error_alerts: config.error_alerts,
             protection_alerts: config.protection_alerts,
+            options: config.options,
+            delivery: crate::delivery::Delivery::default(),
             thresholds: config.levels.try_into()?,
             template: crate::template::Template::parse(&config.body_template)?,
         })
     }
 
-    pub async fn send(&self, host: &HostClient, body: &str) -> Result<(), PluginFault> {
+    pub fn watch_protection(&self) -> bool {
+        self.protection_alerts || self.options.protection_recovery_alerts
+    }
+
+    pub async fn push(&self, host: &HostClient, body: &str) -> Result<(), PluginFault> {
         let request = HttpRequest {
             method: "POST".into(),
             url: self.endpoint.clone(),

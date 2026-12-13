@@ -11,6 +11,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+MANIFEST = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text())
+SCHEMAS = {item["namespace"]: item["schemaVersion"] for item in MANIFEST["state"]}
+
 
 def encode(value):
     return json.dumps(value).encode()
@@ -51,9 +54,10 @@ class Bark(BaseHTTPRequestHandler):
 class Host:
     def __init__(self, server):
         self.endpoint = f"http://127.0.0.1:{server.server_port}/push"
-        self.states = {"alerts": {}, "errors": {}, "protection": {}}
+        self.states = {key: {} for key in SCHEMAS}
         self.records = self.states["alerts"]
         self.credential = "ready"
+        self.plan = "team"
         self.used = [40, 40]
         self.now = int(time.time() * 1000) - 100_000
         self.ends = [self.now + 18_000_000, self.now + 604_800_000]
@@ -66,9 +70,33 @@ class Host:
         self.probe = False
         self.admin_status = 200
         self.admin_calls = []
+        self.account_status = "normal"
+        self.members = []
+        self.groups = []
+        self.invalid_page = False
+        self.usage_queries = []
         self.paged = False
         self.cursors = []
         self.next_call = -1
+
+    def admin(self, uri):
+        if uri.path == "/api/admin/accounts/quota":
+            key, = parse_qs(uri.query)["accountId"]
+            self.admin_calls.append(key)
+            quota = dict(rateLimitReason=self.reason, protectionRules=self.rules,
+                         rateLimitedUntil=self.until, recoveryProbeRequired=self.probe,
+                         pausedWindows=[], modelRateLimits=[])
+            return dict(account=dict(id=key, provider="openai", enabled=True, status=self.account_status,
+                                     name="Team" if key == "a1" else "Backup", quota=quota))
+        assert uri.path in {"/api/admin/accounts", "/api/admin/account-groups"}
+        page = int(parse_qs(uri.query)["page"][0])
+        data = self.members if uri.path.endswith("/accounts") else self.groups
+        size = 3  # exercise hosts that return smaller pages
+        items = data[(page - 1) * size:page * size]
+        if self.invalid_page and page == 2:
+            items = []
+        return dict(items=items, page=dict(page=page, pageSize=size, total=len(data),
+                                          totalPages=(len(data) + size - 1) // size))
 
     def callback(self, method, data, body):
         if method in {"host.auth.list", "host.auth.get_runtime"}:
@@ -85,7 +113,8 @@ class Host:
                     key, next_cursor = "a1", "a1" if self.paged else None
             account = dict(account_id=key, provider_id="openai", credential_revision=1,
                            name="Team" if key == "a1" else "Backup", email="private@example.test", authentication_kind="oauth",
-                           enabled=self.enabled, credential_state=self.credential, has_refresh_token=True)
+                           enabled=self.enabled, credential_state=self.credential, has_refresh_token=True,
+                           plan_type=self.plan)
             if method == "host.auth.get_runtime":
                 return {}, encode(account)
             return {}, encode(dict(accounts=[account], next_cursor=next_cursor))
@@ -112,34 +141,42 @@ class Host:
             previous = records.get(data["key"])
             assert data["expected_version"] == (previous["version"] if previous else None)
             version = (data["expected_version"] or 0) + 1
-            schema = 2 if data["namespace"] == "alerts" else 1
+            schema = SCHEMAS[data["namespace"]]
             records[data["key"]] = dict(value=data["value"], version=version, schema_version=schema)
             return {"version": version}, b""
         if method == "host.http.dispatch":
             uri = urlparse(data["uri"])
-            assert data["method"] == "GET" and uri.path == "/api/admin/accounts/quota"
+            assert data["method"] == "GET"
             assert not uri.netloc and not body and not data["headers"]
-            key, = parse_qs(uri.query)["accountId"]
-            self.admin_calls.append(key)
-            quota = dict(rateLimitReason=self.reason, protectionRules=self.rules,
-                         rateLimitedUntil=self.until, recoveryProbeRequired=self.probe)
-            account = dict(id=key, provider="openai", name="Team" if key == "a1" else "Backup", quota=quota)
             self.next_stream += 1
             handle = f"admin-{self.next_stream}"
-            self.streams[handle] = encode(dict(code=200, data=dict(account=account)))
+            self.streams[handle] = encode(dict(code=200, data=self.admin(uri)))
             return dict(status=self.admin_status, version="HTTP/1.1", headers=[], session=False,
                         body=dict(kind="handle", handle=handle)), b""
         if method == "host.http.body_read":
             handle = data["handle"]
             raw = self.streams[handle]
             if raw:
-                self.streams[handle] = raw[53:]
+                self.streams[handle] = raw[211:]
             else:
                 del self.streams[handle]
-            return {"eof": not raw}, raw[:53]
+            return {"eof": not raw}, raw[:211]
         if method == "host.http.body_close":
             del self.streams[data["handle"]]
             return {}, b""
+        if method == "host.usage.statistics.query":
+            query = json.loads(body)
+            assert query["group_by"] == "model"
+            self.usage_queries.append(query["filter"]["records"])
+            def row(model, count):
+                group = dict(model=model, unassigned_contribution=False) if model else None
+                metrics = dict(values={"request_count": str(count)}, native_request_count=str(count),
+                               contribution_count="0", native_token_samples={}, contribution_token_samples={},
+                               cost_coverage=dict(provider_reported="0", calculated="0", unavailable="0"), costs=[])
+                return dict(kind="statistics", value=dict(group=group, metrics=metrics))
+            batch = dict(complete=True, observation=dict(generated_at_ms=self.now),
+                         items=[row(None, 128), row("model-a", 12), row("model-b", 116)])
+            return {}, encode(dict(reader=None, batch=batch))
         if method == "host.http.do_stream":
             assert data["url"] == self.endpoint and data["method"] == "POST"
             headers = {name: bytes(value).decode() for name, value in data["headers"]}
@@ -331,6 +368,232 @@ def test_concurrent_alerts(binary, server):
         stop(plugin)
 
 
+def member(number, status="normal", reason=None, group=None):
+    return dict(id=f"a{number}", name=f"Team{number}", provider="openai", status=status,
+                enabled=status != "disabled", errorReason=reason, modelAccess=dict(mode="all", models=[]),
+                groups=[] if group is None else [dict(id=group, enabled=True)],
+                quota=dict(rateLimitReason=None, rateLimitedUntil=None, protectionRules=[],
+                           recoveryProbeRequired=False, pausedWindows=[], modelRateLimits=[], windows=[]))
+
+
+def test_pools(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    host.members = [member(i) for i in range(6)]
+    settings = dict(account_alerts=False, quota_alerts=False, pool_alerts=True,
+                    pool_thresholds="5, 3，1,3", pool_model="model-b")
+    plugin = host.session(binary, **settings)
+    try:
+        assert host.call(plugin) == {} and not server.notices
+        host.members[0]["scheduleDuty"] = "offDuty"
+        host.invalid_page = True
+        assert host.call(plugin)["code"] == "fault" and not server.notices
+        host.invalid_page = False
+        host.members[1]["status"] = "rate_limited"
+        host.members[1]["quota"]["modelRateLimits"] = [dict(model="model-a")]
+        assert host.call(plugin) == {} and "可用 5 / 6" in server.notices[-1]
+        assert "排班限制 1 个" in server.notices[-1]
+        host.members[1]["quota"]["modelRateLimits"] = [dict(model="model-b")]
+        assert host.call(plugin) == {} and len(server.notices) == 1
+        host.members[2]["modelAccess"] = dict(mode="denylist", models=["model-b"])
+        assert host.call(plugin) == {} and "可用 3 / 6" in server.notices[-1]
+        host.members[3] = member(3, "quota_exhausted")
+        host.members[3]["quota"]["windows"] = [
+            dict(key="week", accountWide=True, stale=False, limitReached=True, resetAt="2099-01-02T05:30:00+08:00"),
+            dict(key="5h", accountWide=True, stale=False, limitReached=False, resetAt="2099-01-01T02:00:00+08:00"),
+        ]
+        host.members[4] = member(4, "error", "account_banned")
+        assert host.call(plugin) == {} and "可用 1 / 6" in server.notices[-1]
+        assert "01-02 05:30 +08:00" in server.notices[-1]
+        host.members[5] = member(5, "disabled")
+        assert host.call(plugin) == {} and "已无可用账号" in server.notices[-1]
+        assert host.call(plugin) == {} and len(server.notices) == 4
+        host.members[5] = member(5, group="g1")
+        host.groups = [dict(id="g1", name="主力", enabled=True, memberCount=1, modelAccess=dict(mode="all", models=[]))]
+        assert host.call(plugin) == {} and len(server.notices) == 4
+        host.groups[0]["modelAccess"] = dict(mode="allowlist", models=["model-a"])
+        assert host.call(plugin) == {} and "分组「主力」" in server.notices[-1]
+        assert "已无可用账号" in server.notices[-1] and len(server.notices) == 5
+        host.members = []
+        assert host.call(plugin)["code"] == "fault" and len(server.notices) == 6
+        host.groups[0]["memberCount"] = 0
+        assert host.call(plugin) == {} and len(server.notices) == 6
+        assert host.call(plugin) == {} and len(server.notices) == 6
+        assert not host.cursors and not host.streams
+    finally:
+        stop(plugin)
+
+
+def test_batch(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    host.members = [member(i) for i in range(7)]
+    host.members[0] = member(0, "error", "account_banned")
+    plugin = host.session(binary, account_alerts=False, quota_alerts=False, batch_alerts=True)
+    try:
+        assert host.call(plugin) == {} and not server.notices
+        for i, reason in enumerate(["account_banned", "credential_invalid", "credential_expired"], 1):
+            host.members[i] = member(i, "error", reason)
+            assert host.call(plugin) == {} and not server.notices
+        host.members[1] = member(1)
+        assert host.call(plugin) == {}
+        host.members[1] = member(1, "error", "credential_invalid")
+        assert host.call(plugin) == {} and not server.notices
+        host.members[4] = member(4, "error", "access_token_expired")
+        assert host.call(plugin) == {} and len(server.notices) == 1
+        assert "5 分钟内有 4 个不同账号" in server.notices[0] and "Team0" not in server.notices[0]
+        assert all(f"Team{i}" in server.notices[0] for i in range(1,5))
+        host.members[5] = member(5, "error", "account_banned")
+        assert host.call(plugin) == {} and len(server.notices) == 1
+        recent = host.states["batch"]["credentials"]["value"]["recent"]
+        for key in recent:
+            recent[key] -= 301_000
+        host.members[6] = member(6, "error", "account_banned")
+        assert host.call(plugin) == {} and len(server.notices) == 1
+    finally:
+        stop(plugin)
+
+
+def test_quota_activity(binary, server):
+    host = Host(server)
+    host.used = [32, 71]
+    server.notices.clear()
+    settings = dict(account_alerts=False, quota_alerts=False, five_hour_recovery_alerts=True,
+                    weekly_recovery_alerts=True, consumption_alerts=True)
+    plugin = host.session(binary, **settings)
+    try:
+        assert host.call(plugin) == {} and not server.notices
+        host.now += 1000
+        host.used = [52, 72]
+        assert host.call(plugin) == {} and not server.notices
+        stop(plugin)
+        plugin = host.session(binary, **settings)
+        host.now += 1000
+        host.used = [78, 73]
+        assert host.call(plugin) == {} and len(server.notices) == 1
+        notice = server.notices[0]
+        assert "5小时额度消耗异常" in notice and "32.0% → 78.0%" in notice
+        assert "46.0 个百分点" in notice and "128 次请求，主要模型 model-b" in notice
+        assert host.usage_queries[0]["account_ref"] == "a1"
+        host.now += 1000
+        host.used = [83, 100]
+        assert host.call(plugin) == {} and len(server.notices) == 2
+        assert "周额度消耗异常" in server.notices[-1]
+        host.account_status = "quota_exhausted"
+        host.records["a1"]["value"]["windows"]["codex:18000s"]["reset_at_ms"] = host.now + 1
+        assert host.call(plugin) == {} and len(server.notices) == 2
+        host.now += 1000
+        host.used = [5, 100]
+        assert host.call(plugin) == {} and len(server.notices) == 3
+        assert "5小时额度已恢复，剩余 95.0%" in server.notices[-1]
+        assert "周额度剩余 0.0%" in server.notices[-1] and "当前状态为额度耗尽" in server.notices[-1]
+        host.now += 1000
+        host.account_status = "normal"
+        host.used = [9, 2]
+        assert host.call(plugin) == {} and len(server.notices) == 4
+        assert "周额度已恢复" in server.notices[-1] and "账号状态正常" in server.notices[-1]
+        assert host.call(plugin) == {} and len(server.notices) == 4
+        assert len(host.usage_queries) == 2
+        host.plan = "plus"
+        host.now += 1000
+        host.used = [95, 90]
+        assert host.call(plugin) == {} and len(server.notices) == 4
+    finally:
+        stop(plugin)
+
+
+def test_recovery_and_migration(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    plugin = host.session(binary, account_alerts=False, quota_alerts=False, protection_recovery_alerts=True)
+    try:
+        for ns, previous in [("alerts", {"status": "ready", "windows": {"codex:18000s": dict(
+                reset_at_ms=host.ends[0], observed_at_ms=host.now, notified=[50, 80])}}),
+                ("protection", dict(rules=["r1"], until=None))]:
+            upgrade = dict(namespace=ns, from_schema_version=SCHEMAS[ns]-1, to_schema_version=SCHEMAS[ns],
+                           records=[dict(key="a1", version=3, value=previous)])
+            result = host.call(plugin, "plugin.state.migrate", "configuration", encode(upgrade))
+            change, = result["changes"]
+            assert change["action"] == "replace" and change["key"] == "a1"
+            if ns == "alerts":
+                assert change["value"]["windows"]["codex:18000s"]["notified"] == [50, 80]
+            else:
+                assert change["value"]["rules"] == ["r1"] and change["value"]["since_ms"] is None
+        host.reason = "error_protection"
+        host.rules = [dict(id="r1", name="连续拒绝")]
+        assert host.call(plugin) == {} and not server.notices
+        host.states["protection"]["a1"]["value"]["since_ms"] -= 120_000
+        host.rules, host.reason, host.account_status = [], "upstream_rate_limit", "rate_limited"
+        server.codes = [400]
+        assert host.call(plugin)["code"] == "upstream" and host.states["protection"]
+        assert host.call(plugin) == {} and not host.states["protection"]
+        assert "错误保护已解除，原规则「连续拒绝」" in server.notices[-1]
+        assert "约 2 分" in server.notices[-1] and "账号限流" in server.notices[-1]
+        assert host.call(plugin) == {} and len(server.notices) == 2
+    finally:
+        stop(plugin)
+
+
+def test_merged_delivery(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    settings = dict(merge_notifications=True, error_alerts=True, threshold=50, additional_thresholds="80",
+                    pool_alerts=True, body_template="【{account_name}】{content}")
+    host.members = [member(1)]
+    plugin = host.session(binary, **settings)
+    try:
+        for i in range(6):
+            assert host.complete(plugin, i) == {}
+        assert not server.notices and host.states["delivery"]["queue"]["value"]["pending"]
+        host.used = [81, 82]
+        host.credential = "expired"
+        server.codes = [400]
+        assert host.call(plugin)["code"] == "upstream" and len(server.notices) == 1
+        assert server.notices[0].count("【Team】") == 6
+        assert all(value in server.notices[0] for value in ("请求报错", "凭据已过期", "5小时额度", "周额度"))
+        stop(plugin)
+        plugin = host.session(binary, **settings)
+        assert host.call(plugin) == {} and server.notices == [server.notices[0]] * 2
+        assert host.call(plugin) == {} and len(server.notices) == 2
+        host.credential = "ready"
+        assert host.call(plugin) == {} and "账号已就绪" in server.notices[-1]
+        host.credential = "expired"
+        assert host.call(plugin) == {} and len(server.notices) == 3
+        host.members = [member(1, "disabled")]
+        assert host.call(plugin) == {} and "已无可用账号" in server.notices[-1]
+        assert not host.states["delivery"]["queue"]["value"]["pending"]
+        assert len(server.notices) == 4
+    finally:
+        stop(plugin)
+
+
+def test_split_and_cooldown(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    template = "提醒" * 205 + "{account_name}\\n{content}"
+    plugin = host.session(binary, merge_notifications=True, body_template=template, threshold=50)
+    try:
+        host.used = [52, 90]
+        server.codes = [200, 400]
+        assert host.call(plugin)["code"] == "upstream"
+        assert len(server.notices) == 2
+        assert "5小时额度" in server.notices[0] and "周额度" in server.notices[1]
+        assert all(len(body.encode()) <= 2048 for body in server.notices)
+        assert host.call(plugin) == {} and server.notices[1:] == [server.notices[1]] * 2
+        host.credential = "expired"
+        assert host.call(plugin) == {}
+        host.credential = "ready"
+        assert host.call(plugin) == {}
+        sent = host.states["delivery"]["queue"]["value"]["sent"]
+        for key in sent:
+            sent[key] -= 601_000
+        host.credential = "expired"
+        assert host.call(plugin) == {} and len(server.notices) == 6
+        assert "账号凭据已过期" in server.notices[-1]
+    finally:
+        stop(plugin)
+
+
 def main(binary):
     with HTTPServer(("127.0.0.1", 0), Bark) as server:
         server.notices = []
@@ -385,12 +648,12 @@ def main(binary):
             plugin = host.session(binary, threshold=80, additional_thresholds="95")
             old = dict(key="a1", version=3, value={"status":"ready","windows":{
                 "codex:18000s":host.now - 1, "codex:604800s":host.ends[1]}})
-            migration = dict(namespace="alerts", from_schema_version=1, to_schema_version=2, records=[old])
+            migration = dict(namespace="alerts", from_schema_version=1, to_schema_version=3, records=[old])
             result = host.call(plugin, "plugin.state.migrate", "configuration", encode(migration))
             change, = result["changes"]
             assert change["key"] == "a1" and change["action"] == "replace"
             assert all(w["notified"] == [80] for w in change["value"]["windows"].values())
-            host.records["a1"] = dict(value=change["value"], version=1, schema_version=2)
+            host.records["a1"] = dict(value=change["value"], version=1, schema_version=3)
             host.used = [81, 81]
             count = len(server.notices)
             assert poll() == {} and server.notices[count:] == ["Team\n5小时额度已用 81.0%（达到 80%）"]
@@ -420,6 +683,12 @@ def main(binary):
             test_error_alerts(binary, server)
             test_protection_alerts(binary, server)
             test_concurrent_alerts(binary, server)
+            test_pools(binary, server)
+            test_batch(binary, server)
+            test_quota_activity(binary, server)
+            test_recovery_and_migration(binary, server)
+            test_merged_delivery(binary, server)
+            test_split_and_cooldown(binary, server)
         finally:
             if plugin.poll() is None:
                 plugin.kill()

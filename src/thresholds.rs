@@ -80,12 +80,27 @@ impl TryFrom<Fields> for Thresholds {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Period {
+    FiveHour,
+    Weekly,
+    Other,
+}
+
+pub fn period(seconds: Option<u64>) -> Period {
+    match seconds {
+        Some(17_100..=18_900) => Period::FiveHour,
+        Some(574_560..=635_040) => Period::Weekly,
+        _ => Period::Other,
+    }
+}
+
 impl Thresholds {
     pub fn for_window(&self, seconds: Option<u64>) -> &[u8] {
         // 与目标宿主 OpenAI Provider 的时长分类一致，主／次槽位本身不代表周期。
-        match seconds {
-            Some(17_100..=18_900) if !self.five_hour.is_empty() => &self.five_hour,
-            Some(574_560..=635_040) if !self.weekly.is_empty() => &self.weekly,
+        match period(seconds) {
+            Period::FiveHour if !self.five_hour.is_empty() => &self.five_hour,
+            Period::Weekly if !self.weekly.is_empty() => &self.weekly,
             _ => &self.shared,
         }
     }
