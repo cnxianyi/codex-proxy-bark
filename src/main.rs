@@ -1,21 +1,23 @@
 mod alerts;
 mod bark;
+mod errors;
 mod monitor;
+mod protection;
+mod state;
 mod template;
 mod thresholds;
 
 use gateway_plugin_sdk::{
-    Manifest,
+    CallBudgets, Manifest, Stage,
     client::{
         Empty, PluginBuilder, PluginSession, SessionConfig, SessionError, TypedReply, methods,
     },
 };
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let session = PluginSession::accept(
+    let mut session = PluginSession::accept(
         tokio::io::stdin(),
         tokio::io::stdout(),
         SessionConfig::default(),
@@ -26,9 +28,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if hello.plugin_id != manifest.plugin_id()? || hello.contributes != manifest.contributes {
         return Err(SessionError::Handshake.into());
     }
-    let config = Arc::new(bark::Config::parse(hello.configuration.clone())?);
-    let cursor = Arc::new(Mutex::new(None));
+    let config = bark::Config::parse(hello.configuration.clone())?;
+    if config.error_alerts || config.protection_alerts {
+        session.set_call_budgets(CallBudgets::from([(Stage::Observation, 15_000)]))?;
+    }
     let legacy_threshold = config.thresholds.legacy;
+    let monitor = Arc::new(monitor::Monitor::new(config));
+    let observer = Arc::clone(&monitor);
     let plugin = PluginBuilder::from_manifest(manifest)?
         .on(methods::STATE_MIGRATE, move |call| async move {
             Ok(TypedReply::new(alerts::migrate(
@@ -36,12 +42,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 legacy_threshold,
             )?))
         })?
-        .on(methods::RECONCILE, move |call| {
-            let config = Arc::clone(&config);
-            let cursor = Arc::clone(&cursor);
+        .on(methods::OBSERVE, move |call| {
+            let observer = Arc::clone(&observer);
             async move {
-                let mut cursor = cursor.lock().await;
-                monitor::scan(&call.host, &config, &mut cursor).await?;
+                observer.observe(&call.host, call.request).await?;
+                Ok(TypedReply::new(Empty {}))
+            }
+        })?
+        .on(methods::RECONCILE, move |call| {
+            let monitor = Arc::clone(&monitor);
+            async move {
+                monitor.reconcile(&call.host).await?;
                 Ok(TypedReply::new(Empty {}))
             }
         })?

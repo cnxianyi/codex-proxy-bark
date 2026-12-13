@@ -3,13 +3,13 @@
   "publisher": "cnxianyi",
   "name": "bark-alerts",
   "displayName": "Bark 账号与额度告警",
-  "version": "0.2.0",
-  "description": "账号停用、凭据异常或额度达到阈值时，通过 Bark 推送通知。",
+  "version": "0.3.0",
+  "description": "通过 Bark 推送账号状态、额度阈值、集中报错和账号错误保护通知。",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.63.0, <4.0.0" },
   "runtime": "trustedProcess",
   "main": "bin/plugin",
-  "contributes": { "maintenance": { "version": 1 } },
+  "contributes": { "maintenance": { "version": 1 }, "observer": { "version": 2 } },
   "secretFields": ["device_key"],
   "configurationSchema": {
     "type": "object",
@@ -24,7 +24,9 @@
       "weekly_thresholds": {"type": "string", "title": "周额度独立阈值", "description": "例如 70,90。留空使用基础及额外阈值。", "pattern": "^\\s*(?:(?:[1-9][0-9]?|100)(?:\\s*[,，]\\s*(?:[1-9][0-9]?|100))*)?\\s*$", "maxLength": 512},
       "body_template": {"type": "string", "title": "通知正文模板", "description": "使用 {account_name} 和 {content}，可选 {provider}。输入 \\n 换行。", "default": "{account_name}\\n{content}", "maxLength": 512, "pattern": "^(?=[\\s\\S]*\\{account_name\\})(?=[\\s\\S]*\\{content\\})(?:[^{}]|\\{(?:account_name|content|provider)\\})+$"},
       "account_alerts": { "type": "boolean", "title": "推送账号状态变化", "default": true },
-      "quota_alerts": { "type": "boolean", "title": "推送额度告警", "default": true }
+      "quota_alerts": { "type": "boolean", "title": "推送额度告警", "default": true },
+      "error_alerts": { "type": "boolean", "title": "报错监控", "description": "监控范围内最近 60 秒超过 5 个请求报错时通知一次，降至 5 个或以下后可再次触发。", "default": false },
+      "protection_alerts": { "type": "boolean", "title": "错误保护通知", "description": "宿主的账号错误保护触发后，推送账号名称及命中的规则。每次保护只提醒一次。", "default": false }
     }
   },
   "state": [{
@@ -43,5 +45,36 @@
       }
     },
     "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 65536, "migratesFrom": [1]
+  }, {
+    "namespace": "errors", "schemaVersion": 1,
+    "schema": {
+      "type": "object", "additionalProperties": false, "required": ["recent", "pending"],
+      "properties": {
+        "recent": { "type": "array", "maxItems": 6, "items": {
+          "type": "object", "additionalProperties": false, "required": ["id", "at"],
+          "properties": { "id": { "type": "string" }, "at": { "type": "integer", "minimum": 0 } }
+        } },
+        "pending": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "required": ["id", "at", "account_id", "provider", "status"],
+          "properties": {
+            "id": { "type": "string" }, "at": { "type": "integer", "minimum": 0 },
+            "account_id": { "type": ["string", "null"] }, "provider": { "type": ["string", "null"] },
+            "status": { "type": ["integer", "null"] }
+          }
+        }
+      }
+    },
+    "maximumRecords": 1, "maximumBytes": 32768, "maximumValueBytes": 32768
+  }, {
+    "namespace": "protection", "schemaVersion": 1,
+    "schema": {
+      "type": "object", "additionalProperties": false, "required": ["rules", "until"],
+      "properties": {
+        "rules": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+        "until": { "type": ["string", "null"] }
+      }
+    },
+    "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 32768
   }]
 }

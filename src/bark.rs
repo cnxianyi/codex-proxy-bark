@@ -18,6 +18,10 @@ struct Settings {
     account_alerts: bool,
     #[serde(default = "enabled")]
     quota_alerts: bool,
+    #[serde(default)]
+    error_alerts: bool,
+    #[serde(default)]
+    protection_alerts: bool,
 }
 
 fn default_endpoint() -> String {
@@ -34,6 +38,8 @@ pub struct Config {
     pub template: crate::template::Template,
     pub account_alerts: bool,
     pub quota_alerts: bool,
+    pub error_alerts: bool,
+    pub protection_alerts: bool,
 }
 const fn enabled() -> bool {
     true
@@ -64,6 +70,8 @@ impl Config {
             endpoint: config.endpoint,
             account_alerts: config.account_alerts,
             quota_alerts: config.quota_alerts,
+            error_alerts: config.error_alerts,
+            protection_alerts: config.protection_alerts,
             thresholds: config.levels.try_into()?,
             template: crate::template::Template::parse(&config.body_template)?,
         })

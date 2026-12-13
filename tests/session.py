@@ -8,6 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 
@@ -50,30 +51,43 @@ class Bark(BaseHTTPRequestHandler):
 class Host:
     def __init__(self, server):
         self.endpoint = f"http://127.0.0.1:{server.server_port}/push"
-        self.records = {}
+        self.states = {"alerts": {}, "errors": {}, "protection": {}}
+        self.records = self.states["alerts"]
         self.credential = "ready"
         self.used = [40, 40]
         self.now = int(time.time() * 1000) - 100_000
         self.ends = [self.now + 18_000_000, self.now + 604_800_000]
         self.enabled = True
-        self.body = b""
+        self.streams = {}
+        self.next_stream = 0
+        self.reason = None
+        self.rules = []
+        self.until = None
+        self.probe = False
+        self.admin_status = 200
+        self.admin_calls = []
         self.paged = False
         self.cursors = []
         self.next_call = -1
 
     def callback(self, method, data, body):
-        if method == "host.auth.list":
+        if method in {"host.auth.list", "host.auth.get_runtime"}:
             query = json.loads(body)
-            assert query["limit"] == 25
-            self.cursors.append(query["cursor"])
-            if self.paged and query["cursor"] == "a1":
-                key, next_cursor = "a2", None
+            if method == "host.auth.get_runtime":
+                key = query["account_id"]
             else:
-                assert query["cursor"] is None
-                key, next_cursor = "a1", "a1" if self.paged else None
+                assert query["limit"] == 25
+                self.cursors.append(query["cursor"])
+                if self.paged and query["cursor"] == "a1":
+                    key, next_cursor = "a2", None
+                else:
+                    assert query["cursor"] is None
+                    key, next_cursor = "a1", "a1" if self.paged else None
             account = dict(account_id=key, provider_id="openai", credential_revision=1,
-                           name="Team", email="private@example.test", authentication_kind="oauth",
+                           name="Team" if key == "a1" else "Backup", email="private@example.test", authentication_kind="oauth",
                            enabled=self.enabled, credential_state=self.credential, has_refresh_token=True)
+            if method == "host.auth.get_runtime":
+                return {}, encode(account)
             return {}, encode(dict(accounts=[account], next_cursor=next_cursor))
         if method == "host.data.quota.details":
             key = json.loads(body)["account_id"]
@@ -87,31 +101,75 @@ class Host:
             return {}, encode(dict(schema_version=1, account_id=key, observed_at_ms=self.now,
                                    windows=windows, limit_reached=False))
         if method == "host.state.get":
-            return {"record": self.records.get(data["key"])}, b""
+            return {"record": self.states[data["namespace"]].get(data["key"])}, b""
+        if method == "host.state.delete":
+            records = self.states[data["namespace"]]
+            assert data["expected_version"] == records[data["key"]]["version"]
+            del records[data["key"]]
+            return {"deleted": True}, b""
         if method == "host.state.put":
-            previous = self.records.get(data["key"])
+            records = self.states[data["namespace"]]
+            previous = records.get(data["key"])
             assert data["expected_version"] == (previous["version"] if previous else None)
             version = (data["expected_version"] or 0) + 1
-            self.records[data["key"]] = dict(value=data["value"], version=version, schema_version=2)
+            schema = 2 if data["namespace"] == "alerts" else 1
+            records[data["key"]] = dict(value=data["value"], version=version, schema_version=schema)
             return {"version": version}, b""
+        if method == "host.http.dispatch":
+            uri = urlparse(data["uri"])
+            assert data["method"] == "GET" and uri.path == "/api/admin/accounts/quota"
+            assert not uri.netloc and not body and not data["headers"]
+            key, = parse_qs(uri.query)["accountId"]
+            self.admin_calls.append(key)
+            quota = dict(rateLimitReason=self.reason, protectionRules=self.rules,
+                         rateLimitedUntil=self.until, recoveryProbeRequired=self.probe)
+            account = dict(id=key, provider="openai", name="Team" if key == "a1" else "Backup", quota=quota)
+            self.next_stream += 1
+            handle = f"admin-{self.next_stream}"
+            self.streams[handle] = encode(dict(code=200, data=dict(account=account)))
+            return dict(status=self.admin_status, version="HTTP/1.1", headers=[], session=False,
+                        body=dict(kind="handle", handle=handle)), b""
+        if method == "host.http.body_read":
+            handle = data["handle"]
+            raw = self.streams[handle]
+            if raw:
+                self.streams[handle] = raw[53:]
+            else:
+                del self.streams[handle]
+            return {"eof": not raw}, raw[:53]
+        if method == "host.http.body_close":
+            del self.streams[data["handle"]]
+            return {}, b""
         if method == "host.http.do_stream":
             assert data["url"] == self.endpoint and data["method"] == "POST"
             headers = {name: bytes(value).decode() for name, value in data["headers"]}
             with urlopen(Request(self.endpoint, body, headers=headers, method="POST"), timeout=2) as response:
-                self.body = response.read()
+                self.next_stream += 1
+                handle = f"bark-{self.next_stream}"
+                self.streams[handle] = response.read()
                 return dict(status=response.status, http_version="HTTP/1.1", headers=[],
-                            stream="bark-response", trailers=[]), b""
+                            stream=handle, trailers=[]), b""
         if method == "host.http.stream_read":
-            body, self.body = self.body, b""
+            handle = data["stream"]
+            body = self.streams[handle]
+            if body:
+                self.streams[handle] = b""
+            else:
+                del self.streams[handle]
             return {"eof": not body}, body
         raise AssertionError(f"unexpected callback {method}")
 
-    def call(self, plugin, method="plugin.reconcile", stage="maintenance", payload=b""):
+    def begin(self, plugin, method, stage, params, payload=b""):
         self.next_call += 2
+        budget = 2000 if stage == "observation" else 5000
         context = dict(instance_id="test", generation=1, incarnation="fixture", stage=stage,
-                       call_id=self.next_call, timeout_ms=5000, resource_stream=False, resource_scope_id="test")
-        write(plugin.stdin, dict(type="call", id=self.next_call, method=method, context=context), {}, payload)
-        while True:
+                       call_id=self.next_call, timeout_ms=budget, resource_stream=False, resource_scope_id="test")
+        write(plugin.stdin, dict(type="call", id=self.next_call, method=method, context=context), params or {}, payload)
+        return self.next_call
+
+    def finish(self, plugin, calls):
+        replies = {}
+        while len(replies) < len(calls):
             header, data, body = read(plugin.stdout)
             kind = header["type"]
             if kind == "resume":
@@ -120,22 +178,38 @@ class Host:
                 result, body = self.callback(header["method"], data, body)
                 write(plugin.stdin, dict(type="result", id=header["id"]), result, body)
             elif kind in {"result", "error"}:
-                assert header["id"] == self.next_call
-                return header.get("error") or (json.loads(body) if body else data)
+                assert header["id"] in calls and header["id"] not in replies
+                replies[header["id"]] = header.get("error") or (json.loads(body) if body else data)
             else:
                 assert kind in {"suspend", "callback_consumed"}
+        return [replies[call] for call in calls]
+
+    def call(self, plugin, method="plugin.reconcile", stage="maintenance", payload=b"", params=None):
+        call = self.begin(plugin, method, stage, params, payload)
+        return self.finish(plugin, [call])[0]
 
     def session(self, binary, **settings):
         plugin = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         contributes = {"maintenance": {"id": "cnxianyi.bark-alerts.maintenance",
-                                       "version": 1, "stages": ["maintenance"]}}
+                                       "version": 1, "stages": ["maintenance"]},
+                       "observer": {"id": "cnxianyi.bark-alerts.observer",
+                                    "version": 2, "stages": ["observation"]}}
         hello = dict(protocol_version=7, artifact_sha256="0" * 64, plugin_id="cnxianyi.bark-alerts",
                      instance_id="test", generation=1, incarnation="fixture", contributes=contributes)
         write(plugin.stdin, dict(type="hello", handshake=hello),
               dict(device_key="fixture-device", endpoint=self.endpoint, **settings))
         assert read(plugin.stdout)[0]["type"] == "ready"
-        assert self.call(plugin, "plugin.register", "registration")["contributes"]["maintenance"]["version"] == 1
+        registered = self.call(plugin, "plugin.register", "registration")["contributes"]
+        assert registered["maintenance"]["version"] == 1 and registered["observer"]["version"] == 2
         return plugin
+
+    def complete(self, plugin, number, outcome="failed", account="a1", age=0, wait=True):
+        terminal = dict(outcome=outcome, attempt_count=3, send_state="sent", client_status_code=502)
+        event = dict(request_id=f"request-{number}", event_id=f"request-{number}:terminal",
+                     config_revision=1, operation="responses", provider="openai", account_id=account,
+                     completed_at_ms=int(time.time() * 1000) - age, terminal=terminal, usage={})
+        call = self.begin(plugin, "observer.observe", "observation", dict(event="request_completed", data=event))
+        return self.finish(plugin, [call])[0] if wait else call
 
 
 def stop(plugin):
@@ -143,6 +217,118 @@ def stop(plugin):
     assert plugin.wait(timeout=5) == 0
     plugin.stdin.close()
     plugin.stdout.close()
+
+
+def test_error_alerts(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    settings = dict(account_alerts=False, quota_alerts=False, error_alerts=True,
+                    body_template="{provider} · {account_name}\\n{content}")
+    plugin = host.session(binary, **settings)
+    try:
+        for i in range(5):
+            assert host.complete(plugin, i, age=5000) == {}
+        assert host.complete(plugin, 1, age=5000) == {}  # duplicate delivery
+        assert host.complete(plugin, 10, age=61_000) == {}
+        assert host.complete(plugin, 11, "cancelled") == {}
+        assert host.complete(plugin, 12, "succeeded") == {}
+        assert not server.notices
+        stop(plugin)
+        plugin = host.session(binary, **settings)
+        server.codes = [400]
+        assert host.complete(plugin, 5, "incomplete", "a2")["code"] == "upstream"
+        notice = "openai · Backup\n监控范围内 60 秒有 6 个请求报错，触发请求返回 HTTP 502"
+        assert server.notices == [notice]
+        stop(plugin)
+        plugin = host.session(binary, **settings)
+        assert host.call(plugin) == {} and server.notices == [notice, notice]
+        for i in range(20, 35):
+            assert host.complete(plugin, i) == {}
+        assert len(host.states["errors"]["requests"]["value"]["recent"]) == 6
+        assert host.call(plugin) == {} and len(server.notices) == 2
+        assert not host.admin_calls and not host.cursors
+
+        # Advance the stored window past its expiry without sleeping for a minute.
+        for observed in host.states["errors"]["requests"]["value"]["recent"]:
+            observed["at"] -= 61_000
+        for i in range(40, 46):
+            assert host.complete(plugin, i, "rejected", None) == {}
+        assert len(server.notices) == 3 and server.notices[-1].startswith("openai · 未分配账号\n")
+        for observed in host.states["errors"]["requests"]["value"]["recent"]:
+            observed["at"] -= 61_000
+        assert host.call(plugin) == {} and not host.states["errors"]
+        assert not host.streams
+    finally:
+        stop(plugin)
+
+
+def test_protection_alerts(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    settings = dict(account_alerts=False, quota_alerts=False, protection_alerts=True)
+    plugin = host.session(binary, **settings)
+    try:
+        host.reason = "upstream_rate_limit"
+        assert host.call(plugin) == {} and not server.notices
+        host.reason = "error_protection"
+        host.until = "2030-09-10T08:00:00Z"
+        host.probe = True
+        host.rules = [dict(id="r1", name="连续拒绝"), dict(id="r2", name="容量不足")]
+        assert host.complete(plugin, 1) == {}
+        assert server.notices == ["Team\n账号已触发错误保护，命中规则「连续拒绝」「容量不足」，等待探测成功后恢复"]
+        host.until = "2030-09-10T09:00:00Z"
+        host.rules.reverse()
+        assert host.call(plugin) == {} and len(server.notices) == 1
+        host.admin_status = 500
+        assert host.call(plugin)["code"] == "fault" and not host.streams
+        host.admin_status = 200
+        stop(plugin)
+        plugin = host.session(binary, **settings)
+        assert host.call(plugin) == {} and len(server.notices) == 1
+        host.rules = [dict(id="r3", name="请求失败")]
+        host.probe = False
+        server.codes = [400]
+        assert host.call(plugin)["code"] == "upstream"
+        assert host.call(plugin) == {} and host.call(plugin) == {}
+        assert server.notices[1:] == ["Team\n账号已触发错误保护，命中规则「请求失败」"] * 2
+        host.reason, host.rules = None, []
+        assert host.call(plugin) == {} and len(server.notices) == 3 and not host.states["protection"]
+        host.reason, host.rules = "error_protection", [dict(id="r3", name="请求失败")]
+        assert host.call(plugin) == {} and len(server.notices) == 4
+        assert host.complete(plugin, 2, account="a2") == {}
+        assert len(server.notices) == 5 and server.notices[-1].startswith("Backup\n")
+        # A higher-priority account status temporarily hides the deadline, but the rules remain.
+        host.reason, host.until = None, None
+        assert host.call(plugin) == {} and len(server.notices) == 5
+        host.reason, host.until = "error_protection", "2030-09-10T09:00:00Z"
+        assert host.call(plugin) == {} and len(server.notices) == 5
+        host.until = "2030-09-11T09:00:00Z"
+        assert host.call(plugin) == {} and len(server.notices) == 6
+        assert not host.states["errors"] and not host.records and not host.streams
+    finally:
+        stop(plugin)
+
+
+def test_concurrent_alerts(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    plugin = host.session(binary, error_alerts=True, protection_alerts=True)
+    try:
+        # The first five errors have no protection. The next batch crosses both thresholds.
+        for i in range(5):
+            assert host.complete(plugin, i) == {}
+        host.reason = "error_protection"
+        host.rules = [dict(id="r1", name="连续拒绝")]
+        calls = [host.complete(plugin, i, wait=False) for i in range(5, 18)]
+        assert host.finish(plugin, calls) == [{}] * len(calls)
+        assert host.call(plugin) == {}
+        assert sorted(server.notices) == sorted([
+            "Team\n监控范围内 60 秒有 6 个请求报错，触发请求返回 HTTP 502",
+            "Team\n账号已触发错误保护，命中规则「连续拒绝」",
+        ])
+        assert not host.streams
+    finally:
+        stop(plugin)
 
 
 def main(binary):
@@ -159,6 +345,9 @@ def main(binary):
             return host.call(plugin)
         try:
             assert poll() == {} and not server.notices
+            for i in range(6):
+                assert host.complete(plugin, i) == {}
+            assert not server.notices and not host.admin_calls and not host.states["errors"]
             host.used = [85, 69]
             server.codes = [200, 400]
             assert poll()["code"] == "upstream"
@@ -228,6 +417,9 @@ def main(binary):
             assert host.cursors[-4:] == [None, "a1", None, "a1"]
             assert len(server.notices) == count + 2
             stop(plugin)
+            test_error_alerts(binary, server)
+            test_protection_alerts(binary, server)
+            test_concurrent_alerts(binary, server)
         finally:
             if plugin.poll() is None:
                 plugin.kill()

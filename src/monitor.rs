@@ -1,31 +1,79 @@
 use crate::{
     alerts::{Snapshot, quota_message},
     bark::Config,
+    errors::ErrorMonitor,
+    protection::ProtectionMonitor,
+    state::Checkpoint,
 };
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
         data::QuotaFactsQuery,
-        host::{
-            self, AuthListRequest, AuthListResult, AuthRuntimeAccount, StateGetResult,
-            StatePutResult,
-        },
+        host::{self, AuthListRequest, AuthListResult, AuthRuntimeAccount},
+        observation::{Event, RequestOutcome},
     },
     client::{HostClient, SessionError},
 };
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
 
-fn invalid() -> PluginFault {
-    PluginFault::new(ErrorCode::Fault, "宿主返回的账号或插件状态无效")
+pub struct Monitor {
+    config: Config,
+    cursor: Mutex<Option<String>>,
+    errors: ErrorMonitor,
+    protection: ProtectionMonitor,
 }
 
-pub async fn scan(
+impl Monitor {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            cursor: Mutex::new(None),
+            errors: ErrorMonitor::default(),
+            protection: ProtectionMonitor::default(),
+        }
+    }
+
+    pub async fn observe(&self, host: &HostClient, event: Event) -> Result<(), PluginFault> {
+        let Event::RequestCompleted(request) = event else {
+            return Ok(());
+        };
+        if matches!(
+            request.terminal.outcome,
+            RequestOutcome::Succeeded | RequestOutcome::Cancelled
+        ) {
+            return Ok(());
+        }
+        let (burst, protection) = tokio::join!(
+            self.errors.process(host, &self.config, Some(&request)),
+            self.protection
+                .on_error(host, &self.config, request.account_id.as_deref()),
+        );
+        burst.and(protection)
+    }
+
+    pub async fn reconcile(&self, host: &HostClient) -> Result<(), PluginFault> {
+        let mut cursor = self.cursor.lock().await;
+        let (retry, accounts) = tokio::join!(
+            self.errors.process(host, &self.config, None),
+            scan(host, &self.config, &mut cursor, &self.protection),
+        );
+        retry.and(accounts)
+    }
+}
+
+fn invalid() -> PluginFault {
+    PluginFault::new(ErrorCode::Fault, "宿主返回的账号或额度无效")
+}
+
+async fn scan(
     host: &HostClient,
     config: &Config,
     cursor: &mut Option<String>,
+    protection: &ProtectionMonitor,
 ) -> Result<(), PluginFault> {
-    if !config.account_alerts && !config.quota_alerts {
+    if !config.account_alerts && !config.quota_alerts && !config.protection_alerts {
         return Ok(());
     }
     let query = AuthListRequest {
@@ -49,7 +97,14 @@ pub async fn scan(
     for account in page.accounts {
         // 维护预算耗尽时，下轮从后续账号继续，慢账号不会饿死整个列表。
         *cursor = Some(account.account_id.clone());
-        if let Err(error) = inspect(host, config, &account).await {
+        if config.protection_alerts
+            && let Err(error) = protection.check(host, config, &account.account_id).await
+        {
+            first_error.get_or_insert(error);
+        }
+        if (config.account_alerts || config.quota_alerts)
+            && let Err(error) = inspect(host, config, &account).await
+        {
             first_error.get_or_insert(error);
         }
     }
@@ -63,27 +118,8 @@ async fn inspect(
     account: &AuthRuntimeAccount,
 ) -> Result<(), PluginFault> {
     let key = &account.account_id;
-    let reply = host
-        .call(
-            host::STATE_GET,
-            json!({"namespace":"alerts", "key": key}),
-            vec![],
-        )
-        .await
-        .map_err(SessionError::into_plugin_fault)?;
-    let stored: StateGetResult = serde_json::from_value(reply.result).map_err(|_| invalid())?;
-    let version = stored.record.as_ref().map(|r| r.version);
-    let previous: Snapshot = match stored.record {
-        Some(record) => serde_json::from_value(record.value).map_err(|_| invalid())?,
-        None => Snapshot::default(),
-    };
-    let mut state = previous.clone();
-    let mut saved = Checkpoint {
-        host,
-        key,
-        version,
-        value: previous,
-    };
+    let mut saved = Checkpoint::<Snapshot>::load(host, "alerts", key).await?;
+    let mut state = saved.value.clone();
     let name = if account.name.trim().is_empty() {
         key
     } else {
@@ -111,10 +147,7 @@ async fn inspect(
     let Some(observed) = quota.observed_at_ms else {
         return Ok(());
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid())?;
-    let now = i64::try_from(now.as_millis()).map_err(|_| invalid())?;
+    let now = i64::try_from(now_ms()?).map_err(|_| invalid())?;
     for fact in quota.windows {
         let mut window = state.windows.get(&fact.key).cloned().unwrap_or_default();
         let Some(used) = window.observe(&fact, observed, now) else {
@@ -134,27 +167,9 @@ async fn inspect(
     saved.save(&state).await
 }
 
-struct Checkpoint<'a> {
-    host: &'a HostClient,
-    key: &'a str,
-    version: Option<u64>,
-    value: Snapshot,
-}
-
-impl Checkpoint<'_> {
-    async fn save(&mut self, state: &Snapshot) -> Result<(), PluginFault> {
-        if *state == self.value {
-            return Ok(());
-        }
-        let params = json!({"namespace": "alerts", "key": self.key, "expected_version": self.version, "value": state});
-        let reply = self
-            .host
-            .call(host::STATE_PUT, params, vec![])
-            .await
-            .map_err(SessionError::into_plugin_fault)?;
-        let result: StatePutResult = serde_json::from_value(reply.result).map_err(|_| invalid())?;
-        self.version = Some(result.version);
-        self.value.clone_from(state);
-        Ok(())
-    }
+pub fn now_ms() -> Result<u64, PluginFault> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid())?;
+    u64::try_from(now.as_millis()).map_err(|_| invalid())
 }
