@@ -2,6 +2,7 @@ mod activity;
 mod admin;
 mod alerts;
 mod bark;
+mod daily;
 mod delivery;
 mod directory;
 mod errors;
@@ -11,6 +12,7 @@ mod protection;
 mod state;
 mod template;
 mod thresholds;
+mod usage;
 
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, Stage,

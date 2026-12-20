@@ -3,8 +3,8 @@
   "publisher": "cnxianyi",
   "name": "bark-alerts",
   "displayName": "Bark 账号与额度告警",
-  "version": "0.4.1",
-  "description": "通过 Bark 推送账号池不足、批量异常、额度消耗与恢复、集中报错及错误保护通知。",
+  "version": "0.5.0",
+  "description": "通过 Bark 推送用量日报、账号池不足、批量异常、额度消耗与恢复、集中报错及错误保护通知。",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.63.0, <4.0.0" },
   "runtime": "trustedProcess",
@@ -25,6 +25,9 @@
       "body_template": {"type": "string", "title": "通知正文模板", "description": "使用 {account_name} 和 {content}，可选 {provider}。输入 \\n 换行。", "default": "{account_name}\\n{content}", "maxLength": 512, "pattern": "^(?=[\\s\\S]*\\{account_name\\})(?=[\\s\\S]*\\{content\\})(?:[^{}]|\\{(?:account_name|content|provider)\\})+$"},
       "account_alerts": { "type": "boolean", "title": "推送账号状态变化", "default": true },
       "quota_alerts": { "type": "boolean", "title": "推送额度告警", "default": true },
+      "daily_report": { "type": "boolean", "title": "推送每日简报", "description": "每日单独推送前一天全站请求、Token、费用、主要模型和发送时的账号可用情况。", "default": false },
+      "daily_report_time": { "type": "string", "title": "日报发送时间", "description": "24 小时制 HH:MM，到点后首次巡检时发送。", "default": "09:00", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$" },
+      "daily_report_utc_offset": { "type": "string", "title": "日报时区（UTC 偏移）", "description": "同时用于发送时间和统计日期。北京时间填 +08:00，不自动切换夏令时。", "default": "+08:00", "pattern": "^[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00)$" },
       "error_alerts": { "type": "boolean", "title": "报错监控", "description": "监控范围内最近 60 秒超过 5 个请求报错时通知一次，降至 5 个或以下后可再次触发。", "default": false },
       "protection_alerts": { "type": "boolean", "title": "错误保护通知", "description": "宿主的账号错误保护触发后，推送账号名称及命中的规则。每次保护只提醒一次。", "default": false },
       "protection_recovery_alerts": { "type": "boolean", "title": "错误保护解除通知", "description": "确认保护解除后，推送原规则、观察时长及账号当前状态。", "default": false },
@@ -116,6 +119,10 @@
       }
     },
     "maximumRecords": 1, "maximumBytes": 262144, "maximumValueBytes": 262144
+  }, {
+    "namespace": "daily", "schemaVersion": 1,
+    "schema": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "maximumRecords": 1, "maximumBytes": 1024, "maximumValueBytes": 64
   }, {
     "namespace": "delivery", "schemaVersion": 1,
     "schema": { "type": "object", "required": ["pending", "sent"], "additionalProperties": false,

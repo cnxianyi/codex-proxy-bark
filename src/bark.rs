@@ -15,6 +15,8 @@ struct Settings {
     #[serde(flatten)]
     levels: crate::thresholds::Fields,
     #[serde(flatten)]
+    daily: crate::daily::Fields,
+    #[serde(flatten)]
     options: crate::options::Options,
     #[serde(default = "enabled")]
     account_alerts: bool,
@@ -37,6 +39,7 @@ pub struct Config {
     device_key: String,
     endpoint: String,
     pub thresholds: crate::thresholds::Thresholds,
+    pub daily: Option<crate::daily::Schedule>,
     pub template: crate::template::Template,
     pub account_alerts: bool,
     pub quota_alerts: bool,
@@ -80,6 +83,7 @@ impl Config {
             options: config.options,
             delivery: crate::delivery::Delivery::default(),
             thresholds: config.levels.try_into()?,
+            daily: config.daily.schedule()?,
             template: crate::template::Template::parse(&config.body_template)?,
         })
     }
@@ -89,6 +93,16 @@ impl Config {
     }
 
     pub async fn push(&self, host: &HostClient, body: &str) -> Result<(), PluginFault> {
+        self.push_with_title(host, "Codex Proxy 账号监控", body)
+            .await
+    }
+
+    pub async fn push_with_title(
+        &self,
+        host: &HostClient,
+        title: &str,
+        body: &str,
+    ) -> Result<(), PluginFault> {
         let request = HttpRequest {
             method: "POST".into(),
             url: self.endpoint.clone(),
@@ -99,7 +113,7 @@ impl Config {
         };
         let data = json!({
             "device_key": self.device_key, "group": "Codex Proxy",
-            "title": "Codex Proxy 账号监控", "body": body
+            "title": title, "body": body
         });
         let response = host
             .http(request, data.to_string().into_bytes())

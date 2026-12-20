@@ -1,6 +1,7 @@
 use crate::{
     admin::{self, Account},
     bark::Config,
+    daily,
     delivery::fingerprint,
     monitor::now_ms,
     state::Checkpoint,
@@ -68,7 +69,7 @@ impl ModelAccess {
     }
 }
 
-// 只有页码、总数和不同 ID 的数量一致时，才用这轮数据判断归零或批量异常。
+// 只有页码、总数和不同 ID 的数量一致时，才用这轮数据生成告警或日报。
 async fn list<T: DeserializeOwned>(
     host: &HostClient,
     path: &str,
@@ -162,13 +163,17 @@ impl Pool {
             "账号池可用数量不足"
         };
         lines.push(format!("{label}，可用 {} / {}", self.available, self.total));
+        self.append_restrictions(&mut lines);
+        lines.join("\n")
+    }
+
+    fn append_restrictions(&self, lines: &mut Vec<String>) {
         for (reason, count) in &self.blocked {
             lines.push(format!("{reason} {count} 个"));
         }
         if let Some(reset) = self.reset {
             lines.push(format!("最近额度重置 {}", reset.format("%m-%d %H:%M %:z")));
         }
-        lines.join("\n")
     }
 }
 
@@ -355,8 +360,10 @@ async fn batch(
 }
 
 pub async fn scan(host: &HostClient, config: &Config) -> Result<(), PluginFault> {
-    if !config.options.pool_alerts && !config.options.batch_alerts {
-        return Ok(());
+    let report = daily::pending(host, config).await;
+    if !config.options.pool_alerts && !config.options.batch_alerts && !matches!(report, Ok(Some(_)))
+    {
+        return report.map(|_| ());
     }
     let members = list(host, "accounts", |m: &Member| &m.account.id).await?;
     let now = now_ms()?;
@@ -366,6 +373,15 @@ pub async fn scan(host: &HostClient, config: &Config) -> Result<(), PluginFault>
     }
     if config.options.batch_alerts {
         result = result.and(batch(host, config, &members, now).await);
+    }
+    if let Some(report) = report? {
+        let mut pool = Pool::default();
+        for member in members.values() {
+            pool.add(member, "", true, now);
+        }
+        let mut lines = vec![format!("当前可用账号 {} / {}", pool.available, pool.total)];
+        pool.append_restrictions(&mut lines);
+        result = result.and(report.send(host, config, &lines.join("\n")).await);
     }
     result
 }

@@ -10,10 +10,6 @@ use gateway_plugin_sdk::{
     call::{
         data::{QuotaDetails, QuotaWindowDetails},
         host::AuthRuntimeAccount,
-        services::usage::{
-            QueryUsageStatistics, UsageGrouping, UsageMetric, UsageReadFilter, UsageReadItem,
-            UsageRecordFilter,
-        },
     },
     client::HostClient,
 };
@@ -58,55 +54,14 @@ fn remaining(fact: &QuotaWindowDetails, used: f64) -> String {
 }
 
 async fn usage(host: &HostClient, id: &str, start_ms: i64, end_ms: i64) -> Option<String> {
-    let filter = UsageReadFilter {
-        records: UsageRecordFilter {
-            start_ms,
-            end_ms,
-            account_ref: Some(id.to_owned()),
-            provider: None,
-            model: None,
-            client_key_ref: None,
-        },
-        routing_group_ref: None,
-    };
-    let mut reader = host
-        .query_usage_statistics(QueryUsageStatistics {
-            filter,
-            group_by: UsageGrouping::Model,
-            batch_size: None,
-        })
+    let summary = crate::usage::read(host, Some(id), start_ms, end_ms)
         .await
         .ok()?;
-    let mut total = None;
-    let mut top = None;
-    while let Some(batch) = reader.next_batch().await.ok()? {
-        for item in batch.items {
-            let UsageReadItem::Statistics(row) = item else {
-                continue;
-            };
-            let Some(count) = row.metrics.values.get(&UsageMetric::RequestCount) else {
-                continue;
-            };
-            if let Some(group) = row.group {
-                if let Some(model) = group.model
-                    && count.get() > 0
-                    && top.as_ref().is_none_or(|(n, _)| count.get() > *n)
-                {
-                    top = Some((count.get(), model));
-                }
-            } else {
-                total = Some(count.get());
-            }
-        }
-        if batch.complete {
-            let mut detail = format!("同期已统计 {} 次请求", total?);
-            if let Some((_, model)) = top {
-                detail.push_str(&format!("，主要模型 {model}"));
-            }
-            return Some(detail);
-        }
+    let mut detail = format!("同期已统计 {} 次请求", summary.requests);
+    if let Some((_, model)) = summary.top {
+        detail.push_str(&format!("，主要模型 {model}"));
     }
-    None
+    Some(detail)
 }
 
 pub struct Reading<'a> {

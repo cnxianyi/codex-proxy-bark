@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -41,6 +42,7 @@ class Bark(BaseHTTPRequestHandler):
         notice = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert notice["device_key"] == "fixture-device"
         assert set(notice) == {"device_key", "title", "body", "group"}
+        self.server.last_title = notice["title"]
         self.server.notices.append(notice["body"])
         code = self.server.codes.pop(0) if self.server.codes else 200
         self.send_response(200)
@@ -76,6 +78,8 @@ class Host:
         self.groups = []
         self.invalid_page = False
         self.usage_queries = []
+        self.incomplete_usage = False
+        self.usage_batch = None
         self.paged = False
         self.cursors = []
         self.next_call = -1
@@ -175,9 +179,24 @@ class Host:
                                contribution_count="0", native_token_samples={}, contribution_token_samples={},
                                cost_coverage=dict(provider_reported="0", calculated="0", unavailable="0"), costs=[])
                 return dict(kind="statistics", value=dict(group=group, metrics=metrics))
-            batch = dict(complete=True, observation=dict(generated_at_ms=self.now),
+            batch = dict(complete=True, observation=dict(generated_at_ms=self.now, total_groups="2"),
                          items=[row(None, 128), row("model-a", 12), row("model-b", 116)])
+            if query["filter"]["records"]["account_ref"] is None:
+                metrics = batch["items"][0]["value"]["metrics"]
+                metrics["values"].update(success_count="120", failure_count="5", incomplete_count="2",
+                                         cancelled_count="1", total_tokens="8500", input_tokens="8000",
+                                         output_tokens="500")
+                metrics["costs"] = [dict(amount="1.25", currency="USD"), dict(amount="3", currency="CNY")]
+                batch["complete"] = False
+                if not self.incomplete_usage:
+                    self.usage_batch = dict(complete=True, observation=batch["observation"],
+                                            items=[batch["items"].pop()])
+                    return {}, encode(dict(reader="usage", batch=batch))
             return {}, encode(dict(reader=None, batch=batch))
+        if method == "host.usage.read.next":
+            assert json.loads(body) == {"reader": "usage"} and self.usage_batch
+            batch, self.usage_batch = self.usage_batch, None
+            return {}, encode(batch)
         if method == "host.http.do_stream":
             assert data["url"] == self.endpoint and data["method"] == "POST"
             headers = {name: bytes(value).decode() for name, value in data["headers"]}
@@ -399,6 +418,56 @@ def member(number, status="normal", reason=None, group=None):
                 groups=[] if group is None else [dict(id=group, enabled=True)],
                 quota=dict(rateLimitReason=None, rateLimitedUntil=None, protectionRules=[],
                            recoveryProbeRequired=False, pausedWindows=[], modelRateLimits=[], windows=[]))
+
+
+def test_daily_report(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    # Keep the simulated local time near noon even when CI runs just before midnight.
+    now = datetime.now(timezone.utc)
+    hours = 12 - now.hour
+    offset = f"{hours:+03}:00"
+    end = now.astimezone(timezone(timedelta(hours=hours))).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = end - timedelta(days=1)
+    day = start.date().isoformat()
+    host.members = [member(1), member(2), member(3, "error", "access_token_expired"),
+                    member(4, "quota_exhausted"), member(5, "disabled")]
+    settings = dict(account_alerts=False, quota_alerts=False, daily_report=True, merge_notifications=True,
+                    daily_report_utc_offset=offset, body_template="{provider} · {account_name}\\n{content}")
+    plugin = host.session(binary, daily_report_time="23:59", **settings)
+    try:
+        host.invalid_page = True
+        assert host.call(plugin) == {} and not host.usage_queries and not server.notices
+        stop(plugin)
+        plugin = host.session(binary, daily_report_time="00:00", **settings)
+        assert host.call(plugin)["code"] == "fault" and not host.usage_queries
+        host.invalid_page = False
+        host.incomplete_usage = True
+        assert host.call(plugin)["code"] == "fault" and not server.notices and not host.states["daily"]
+        host.incomplete_usage = False
+        server.codes = [400]
+        assert host.call(plugin)["code"] == "upstream" and not host.states["daily"]
+        assert host.call(plugin) == {} and server.last_title == "Codex Proxy 日报"
+        assert len(server.notices) == 2 and server.notices[0] == server.notices[1]
+        text = server.notices[-1]
+        assert text.startswith(f"全站 · {day}（UTC{offset}）\n请求 128 次，成功率 93.8%")
+        assert "成功 120 · 失败 5 · 未完成 2 · 取消 1" in text
+        assert "已统计 Token 8500 · 输入 8000 · 输出 500" in text
+        assert "1.25 USD、3 CNY" in text and "主要模型 model-b（116 次）" in text
+        assert "当前可用账号 2 / 5" in text and "凭据异常 1 个" in text and "额度耗尽 1 个" in text
+        assert host.states["daily"]["last_date"]["value"] == day and not host.states["delivery"]
+        assert not host.cursors and not host.usage_batch
+        assert host.usage_queries[-1] == dict(start_ms=int(start.timestamp() * 1000),
+                                              end_ms=int(end.timestamp() * 1000), account_ref=None,
+                                              provider=None, model=None, client_key_ref=None)
+        # Once acknowledged, a restart and another due poll must not re-read the directory or usage.
+        host.admin_status = 500
+        assert host.call(plugin) == {}
+        stop(plugin)
+        plugin = host.session(binary, daily_report_time="00:00", **settings)
+        assert host.call(plugin) == {} and len(host.usage_queries) == 3 and len(server.notices) == 2
+    finally:
+        stop(plugin)
 
 
 def test_pools(binary, server):
@@ -709,6 +778,7 @@ def main(binary):
             test_error_alerts(binary, server)
             test_protection_alerts(binary, server)
             test_concurrent_alerts(binary, server)
+            test_daily_report(binary, server)
             test_pools(binary, server)
             test_batch(binary, server)
             test_quota_activity(binary, server)
