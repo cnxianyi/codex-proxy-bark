@@ -26,18 +26,18 @@ pub struct Window {
 }
 
 impl Snapshot {
-    pub fn account(&mut self, account: &AuthRuntimeAccount) -> Option<&'static str> {
-        let status = if account.enabled {
-            &account.credential_state
-        } else {
-            "disabled"
-        };
-        let label = match status {
-            "disabled" => "账号已停用",
-            "expired" => "账号凭据已过期",
-            "banned" => "账号已被封禁",
-            "invalid" => "账号凭据无效",
-            "ready" => "账号已就绪",
+    pub fn account(&mut self, account: &AuthRuntimeAccount, now: i64) -> Option<&'static str> {
+        let token_expired = account
+            .access_token_expires_at_ms
+            .is_some_and(|at| at <= now);
+        let (status, label) = match (account.enabled, account.credential_state.as_str()) {
+            (false, _) | (_, "disabled") => ("disabled", "账号已停用"),
+            // CPR 等待续期时凭据仍可为 ready，后续确认凭据过期也只提醒一次
+            (true, "ready") if token_expired => ("expired", "账号访问令牌已过期"),
+            (true, "expired") => ("expired", "账号凭据已过期"),
+            (true, "banned") => ("banned", "账号已被封禁"),
+            (true, "invalid") => ("invalid", "账号凭据无效"),
+            (true, "ready") => ("ready", "账号已就绪"),
             _ => return None,
         };
         if self.status.as_deref() == Some(status) {

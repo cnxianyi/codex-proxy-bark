@@ -57,6 +57,7 @@ class Host:
         self.states = {key: {} for key in SCHEMAS}
         self.records = self.states["alerts"]
         self.credential = "ready"
+        self.token_expires_at_ms = None
         self.plan = "team"
         self.used = [40, 40]
         self.now = int(time.time() * 1000) - 100_000
@@ -114,7 +115,7 @@ class Host:
             account = dict(account_id=key, provider_id="openai", credential_revision=1,
                            name="Team" if key == "a1" else "Backup", email="private@example.test", authentication_kind="oauth",
                            enabled=self.enabled, credential_state=self.credential, has_refresh_token=True,
-                           plan_type=self.plan)
+                           access_token_expires_at_ms=self.token_expires_at_ms, plan_type=self.plan)
             if method == "host.auth.get_runtime":
                 return {}, encode(account)
             return {}, encode(dict(accounts=[account], next_cursor=next_cursor))
@@ -254,6 +255,30 @@ def stop(plugin):
     assert plugin.wait(timeout=5) == 0
     plugin.stdin.close()
     plugin.stdout.close()
+
+
+def test_access_token_expiry(binary, server):
+    host = Host(server)
+    server.notices.clear()
+    plugin = host.session(binary, quota_alerts=False)
+    try:
+        host.token_expires_at_ms = host.ends[0]
+        assert host.call(plugin) == {} and not server.notices
+        # CPR can expire just the access token on 401 token_revoked, leaving credentials ready.
+        host.token_expires_at_ms = host.now
+        expired = "Team\n账号访问令牌已过期"
+        assert host.call(plugin) == {} and server.notices == [expired]
+        stop(plugin)
+        plugin = host.session(binary, quota_alerts=False)
+        for credential in ("ready", "expired", "ready"):
+            host.credential = credential
+            assert host.call(plugin) == {} and server.notices == [expired]
+        host.token_expires_at_ms = host.ends[0]
+        assert host.call(plugin) == {} and server.notices == [expired, "Team\n账号已就绪"]
+        host.token_expires_at_ms = host.now
+        assert host.call(plugin) == {} and server.notices == [expired, "Team\n账号已就绪", expired]
+    finally:
+        stop(plugin)
 
 
 def test_error_alerts(binary, server):
@@ -680,6 +705,7 @@ def main(binary):
             assert host.cursors[-4:] == [None, "a1", None, "a1"]
             assert len(server.notices) == count + 2
             stop(plugin)
+            test_access_token_expiry(binary, server)
             test_error_alerts(binary, server)
             test_protection_alerts(binary, server)
             test_concurrent_alerts(binary, server)

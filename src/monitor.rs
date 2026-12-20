@@ -98,6 +98,7 @@ async fn scan(
         return Err(invalid());
     }
     let page: AuthListResult = serde_json::from_slice(&reply.payload).map_err(|_| invalid())?;
+    let listed_at = i64::try_from(now_ms()?).map_err(|_| invalid())?;
     let mut first_error = None;
     for account in page.accounts {
         // 维护预算耗尽时，下轮从后续账号继续，慢账号不会饿死整个列表。
@@ -107,7 +108,7 @@ async fn scan(
         {
             first_error.get_or_insert(error);
         }
-        if watch_accounts && let Err(error) = inspect(host, config, &account).await {
+        if watch_accounts && let Err(error) = inspect(host, config, &account, listed_at).await {
             first_error.get_or_insert(error);
         }
     }
@@ -119,6 +120,7 @@ async fn inspect(
     host: &HostClient,
     config: &Config,
     account: &AuthRuntimeAccount,
+    listed_at: i64,
 ) -> Result<(), PluginFault> {
     let key = &account.account_id;
     let mut saved = Checkpoint::<Snapshot>::load(host, "alerts", key).await?;
@@ -131,7 +133,7 @@ async fn inspect(
     let render = |content: &str| config.template.render(name, content, &account.provider_id);
 
     if config.account_alerts {
-        if let Some(message) = state.account(account) {
+        if let Some(message) = state.account(account, listed_at) {
             config
                 .notify(host, ("status", key, message), &render(message))
                 .await?;
