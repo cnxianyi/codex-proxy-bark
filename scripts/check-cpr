@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# 在临时副本测试目标 CPR 提交，不修改发布依赖和本地安装包
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tag=${1:?expected CPR release tag}
+rev=${2:?expected CPR commit SHA}
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$rev" =~ ^[0-9a-f]{40}$ ]]
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -R Cargo.toml Cargo.lock rust-toolchain.toml plugin.json src tests scripts "$work/"
+cd "$work"
+unset CARGO_TARGET_DIR
+
+python3 - "$rev" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+path = Path("Cargo.toml")
+source = path.read_text()
+pin = tomllib.loads(source)["dependencies"]["gateway-plugin-sdk"]["rev"]
+if source.count(pin) != 1:
+    raise SystemExit("无法唯一定位 gateway-plugin-sdk 的提交")
+path.write_text(source.replace(pin, sys.argv[1]))
+PY
+
+# 从 Cargo 实际使用的同一份 CPR 源码取打包工具和宿主兼容声明
+sdk=$(cargo metadata --format-version 1 | jq -er --arg rev "$rev" '
+  .packages[] | select(.name == "gateway-plugin-sdk" and (.source | endswith("#" + $rev))) | .manifest_path')
+backend=$(cd "$(dirname "$sdk")/../../.." && pwd)
+echo "Checking $tag ($rev)"
+export CPR_VERSION=${tag#v}
+export CPR_CONTRACT="$backend/crates/gateway-plugin/runtime/plugin-host-compatibility.json"
+cargo test --locked
+cargo install --locked --path "$backend/apps/plugin-cli" --root "$work/tools"
+PLUGIN_CLI="$work/tools/bin/cpr-plugin" bash scripts/package
+(cd dist && shasum -a 256 -c *.sha256)
+mkdir unpacked
+tar -xzf dist/*.tar.gz -C unpacked
+cargo test --locked --test compatibility -- --ignored --nocapture
+python3 tests/session.py unpacked/bin/plugin

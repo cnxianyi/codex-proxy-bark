@@ -1,0 +1,59 @@
+name: CPR compatibility
+
+on:
+  schedule:
+    - cron: '23 3,15 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpr-compatibility-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the latest stable CPR release
+        id: cpr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo=zyycn/codex-proxy-rs
+          tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected CPR release tag"; exit 1; }
+          rev=$(gh api "repos/$repo/commits/$tag" --jq .sha)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "### [CPR $tag](https://github.com/$repo/releases/tag/$tag) · [${rev:0:8}](https://github.com/$repo/commit/$rev)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Look up a previous successful check
+        id: passed
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cpr-passed
+          key: cpr-${{ steps.cpr.outputs.tag }}-${{ steps.cpr.outputs.rev }}-${{ github.sha }}
+          lookup-only: true
+      - name: Test with the upstream SDK and CLI
+        env:
+          TAG: ${{ steps.cpr.outputs.tag }}
+          REV: ${{ steps.cpr.outputs.rev }}
+          PASSED: ${{ steps.passed.outputs.cache-hit }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$PASSED" == true ]]; then
+            echo "相同的 CPR 和插件提交已通过检查，本轮跳过构建。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if bash scripts/check-cpr "$TAG" "$REV"; then
+            echo "$REV" > "$RUNNER_TEMP/cpr-passed"
+            echo "已通过 Linux x86_64 编译、打包、宿主兼容性和模拟会话测试。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "检查失败，请查看日志，核对 SDK、RPC、宿主能力及构建环境。" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
