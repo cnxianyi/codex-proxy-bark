@@ -1,3 +1,5 @@
+//! 读取宿主管理接口，区分整号限制与部分模型限制
+
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::middleware::http::Version,
@@ -85,6 +87,7 @@ pub struct Quota {
 pub struct Reset {
     pub key: String,
     pub reset_at: Option<String>,
+    pub group_denied_until: Option<String>,
     pub stale: bool,
     pub account_wide: bool,
     pub limit_reached: bool,
@@ -100,6 +103,14 @@ pub struct ModelLimit {
 pub struct Rule {
     pub id: String,
     pub name: String,
+}
+
+impl Quota {
+    fn has_model_limits(&self) -> bool {
+        // CPR 只在模型组限制生效时返回 groupDeniedUntil，窗口不包含组内模型清单
+        !self.model_rate_limits.is_empty()
+            || self.windows.iter().any(|w| w.group_denied_until.is_some())
+    }
 }
 
 impl Account {
@@ -133,7 +144,7 @@ impl Account {
         {
             return Some("排班限制");
         }
-        // 宿主将部分模型受限也显示为 rate_limited，其他模型仍可用。
+        // 只有明确列出的单模型限流才用于匹配指定模型
         if !model.is_empty()
             && quota
                 .model_rate_limits
@@ -142,7 +153,7 @@ impl Account {
         {
             return Some("模型限流");
         }
-        if self.status == "rate_limited" && quota.model_rate_limits.is_empty() {
+        if self.status == "rate_limited" && !quota.has_model_limits() {
             return Some("账号限流");
         }
         None
@@ -150,7 +161,7 @@ impl Account {
 
     pub fn status_message(&self) -> String {
         match self.restriction("") {
-            None if !self.quota.model_rate_limits.is_empty() => "部分模型仍限流".into(),
+            None if self.quota.has_model_limits() => "部分模型仍限流".into(),
             None => "账号状态正常".into(),
             Some(reason) => format!("当前状态为{reason}"),
         }
@@ -166,4 +177,38 @@ pub async fn read_account(host: &HostClient, id: &str) -> Result<Account, Plugin
         return Err(invalid());
     }
     Ok(data.account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_denial_does_not_hide_account_or_model_restrictions() {
+        let mut account: Account = serde_json::from_value(serde_json::json!({
+            "id": "a1", "name": "Team", "provider": "antigravity",
+            "status": "rate_limited", "enabled": true,
+            "quota": {
+                "recoveryProbeRequired": false, "protectionRules": [],
+                "modelRateLimits": [], "pausedWindows": [],
+                "windows": [{
+                    "key": "model-weekly", "stale": false, "accountWide": false,
+                    "limitReached": false, "groupDeniedUntil": "2099-01-01T00:00:00Z"
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(account.restriction(""), None);
+        assert_eq!(account.status_message(), "部分模型仍限流");
+        account
+            .quota
+            .model_rate_limits
+            .push(ModelLimit { model: "a".into() });
+        assert_eq!(account.restriction("a"), Some("模型限流"));
+        assert_eq!(account.restriction("b"), None);
+        account.quota.rate_limit_reason = Some("upstream_rate_limit".into());
+        assert_eq!(account.restriction(""), Some("账号限流"));
+        account.quota.rate_limit_reason = Some("error_protection".into());
+        assert_eq!(account.restriction(""), Some("错误保护"));
+    }
 }

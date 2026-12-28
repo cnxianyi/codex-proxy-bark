@@ -1,6 +1,15 @@
 # Bark 账号与额度告警
 
-在 iPhone 上接收 Codex Proxy RS 用量日报、账号池告警、额度变化、批量账号异常、集中报错和错误保护通知。插件使用 `observer` v2 观察请求完成事件，使用 `maintenance` v1 巡检账号，通过 Bark 的 `POST /push` 发送通知。适用于 Codex Proxy RS `>=3.63.0, <4.0.0`，清单 v2、进程协议 v7。
+在 iPhone 上接收 Codex Proxy RS 用量日报、账号池告警、额度变化、批量账号异常、集中报错和错误保护通知。插件使用 `observer` v2 观察请求完成事件，使用 `maintenance` v1 巡检账号，通过 Bark 的 `POST /push` 发送通知。使用清单 v2 和进程协议 RPC v9。
+
+## 版本选择
+
+| Codex Proxy RS 正式版 | 插件版本 | 进程协议 |
+| --- | --- | --- |
+| `>=3.70.0, <4.0.0`，宿主支持 RPC v9 | [v0.6.0](https://github.com/cnxianyi/codex-proxy-bark/releases/tag/v0.6.0) | v9 |
+| 3.63.0 至 3.69.x，宿主支持 RPC v7 | [v0.5.0](https://github.com/cnxianyi/codex-proxy-bark/releases/tag/v0.5.0) | v7 |
+
+[CPR v3.70.0](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0) 只加载 RPC v9 插件。升级宿主后，在「插件管理」安装对应平台的 v0.6.0，打开原插件的版本列表并确认切换，核对启用状态。无需卸载或重建实例，v0.5.0 的配置、设备 Key 和告警记录可沿用。仍使用 RPC v7 时，请在 GitHub 来源中指定标签 `v0.5.0`。
 
 ## 安装
 
@@ -73,7 +82,7 @@ openai 账号池
 最近额度重置 12-14 13:30 +08:00
 ```
 
-可用数按宿主账号状态、排班、额度暂停、整号限流及错误保护估算。仅部分模型限流时，账号仍可用于其他模型。在「账号池监控模型」中填入上游模型 ID，可进一步检查账号与分组的模型白名单、黑名单及该模型的限流。具体请求还受 Key 权限、上游实际支持的模型和实时并发等因素影响。
+可用数按宿主账号状态、排班、额度暂停、整号限流及错误保护估算。仅部分模型或模型组限流时，账号仍可用于其他模型。在「账号池监控模型」中填入上游模型 ID，可进一步检查账号与分组的模型白名单、黑名单及该模型的单独限流。CPR 的账号接口未列出 Antigravity 受限模型组的成员，插件无法判断指定模型是否在该组内。具体请求还受 Key 权限、上游实际支持的模型和实时并发等因素影响。
 
 「批量账号异常告警」首次读取时记录已有异常。随后默认在 5 分钟内第 4 个不同账号出现凭据过期、无效或封禁时提醒。窗口内同一账号反复异常只计一次。模板里的账号名显示最多 6 个受影响账号，账号池告警则显示平台或分组名称。
 
@@ -138,11 +147,11 @@ Team
 
 ## 构建与验证
 
-需要 Rust 1.99.1 和 Python 3。以下命令安装与 SDK 匹配的打包 CLI 并运行检查。
+需要 Rust 1.99.1 和 Python 3。SDK 和打包 CLI 都固定在 CPR v3.70.0 的同一提交。切换 RPC 版本时须重新编译插件并使用匹配的 CLI 打包。
 
 ```sh
 cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git \
-  --rev c394aa48e9cee5b2246928eeb7748fe2a14486cb codex-proxy-plugin-cli
+  --rev e110812fe1b6726459ce709ec11e7cb4f59c9643 codex-proxy-plugin-cli
 
 cargo fmt --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
@@ -151,7 +160,7 @@ bash scripts/package
 (cd dist && shasum -a 256 -c *.sha256)
 ```
 
-在当前平台构建后，可解包并运行进程级测试。测试启动模拟宿主和本机 HTTP 接收端，使用虚构的设备 Key。
+在当前平台构建后，可解包并运行进程级测试。测试在本机模拟 RPC v9 宿主和 Bark 服务，使用虚构的设备 Key，检查握手、回调、通知和旧协议拒绝行为。
 
 ```sh
 mkdir -p target/smoke
@@ -163,4 +172,4 @@ python3 tests/session.py target/smoke/bin/plugin
 
 打包流程覆盖 Linux x86_64、Linux ARM64 和 macOS Apple Silicon。推送与清单版本一致的 `v*` 标签后，GitHub Actions 在对应平台构建、校验并测试安装包，随后将三个包及其摘要发布到 Release。
 
-开发依据见 [作者的插件说明](https://github.com/zyycn/codex-proxy-rs/issues/278)、[cpr-plugin-dev 开发技能](https://github.com/zyycn/codex-proxy-rs/tree/v3.63.0/.agents/skills/cpr-plugin-dev) 和 [Bark 推送协议](https://github.com/Finb/bark-server/blob/master/docs/API_V2.md)。
+开发依据见 [作者的插件说明](https://github.com/zyycn/codex-proxy-rs/issues/278)、[cpr-plugin-dev 开发技能](https://github.com/zyycn/codex-proxy-rs/tree/v3.70.0/.agents/skills/cpr-plugin-dev) 和 [Bark 推送协议](https://github.com/Finb/bark-server/blob/master/docs/API_V2.md)。

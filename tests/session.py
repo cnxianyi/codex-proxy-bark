@@ -1,4 +1,5 @@
-"""Exercise the packaged process through protocol v7 and a loopback Bark endpoint."""
+"""Exercise the packaged process through RPC v9 and a loopback Bark endpoint."""
+import base64
 import json
 import signal
 import struct
@@ -8,31 +9,45 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 MANIFEST = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text())
 SCHEMAS = {item["namespace"]: item["schemaVersion"] for item in MANIFEST["state"]}
+PROTOCOL_VERSION = 9
+JSON_CONTENT_TYPE = base64.b64encode(b"application/json").decode()
 
 
 def encode(value):
     return json.dumps(value).encode()
 
 
-def write(pipe, header, data=None, body=b""):
+def write(pipe, header, data=None, body=b"", *, context=None):
+    # Only Call carries context. Control frames have no data_bytes field.
+    context = b"" if context is None else encode(context)
     data = b"" if data is None else encode(data)
-    header = encode(dict(header, data_bytes=len(data)))
-    pipe.write(struct.pack(">IQ", len(header), len(data) + len(body)) + header + data + body)
+    if context:
+        header = dict(header, context_bytes=len(context))
+    if data:
+        header = dict(header, data_bytes=len(data))
+    header = encode(header)
+    payload = context + data + body
+    pipe.write(struct.pack(">IQ", len(header), len(payload)) + header + payload)
     pipe.flush()
 
 
 def read(pipe):
-    header_len, body_len = struct.unpack(">IQ", pipe.read(12))
+    header_len, payload_len = struct.unpack(">IQ", pipe.read(12))
+    assert 0 < header_len <= 65536
     header = json.loads(pipe.read(header_len))
-    size = header.get("data_bytes", 0)
-    data = json.loads(pipe.read(size)) if size else None
-    return header, data, pipe.read(body_len - size)
+    if header["type"] in {"result", "error", "callback"}:
+        size = header["data_bytes"]
+        assert 0 < size <= payload_len
+        return header, json.loads(pipe.read(size)), pipe.read(payload_len - size)
+    assert "data_bytes" not in header and payload_len == 0
+    return header, None, b""
 
 
 class Bark(BaseHTTPRequestHandler):
@@ -156,9 +171,11 @@ class Host:
             self.next_stream += 1
             handle = f"admin-{self.next_stream}"
             self.streams[handle] = encode(dict(code=200, data=self.admin(uri)))
-            return dict(status=self.admin_status, version="HTTP/1.1", headers=[], session=False,
+            headers = [dict(name="content-type", value=JSON_CONTENT_TYPE)]
+            return dict(status=self.admin_status, version="HTTP/1.1", headers=headers, session=False,
                         body=dict(kind="handle", handle=handle)), b""
         if method == "host.http.body_read":
+            assert data["maximum_bytes"] == 256 * 1024
             handle = data["handle"]
             raw = self.streams[handle]
             if raw:
@@ -199,14 +216,15 @@ class Host:
             return {}, encode(batch)
         if method == "host.http.do_stream":
             assert data["url"] == self.endpoint and data["method"] == "POST"
-            headers = {name: bytes(value).decode() for name, value in data["headers"]}
+            headers = {name: base64.b64decode(value, validate=True).decode() for name, value in data["headers"]}
             with urlopen(Request(self.endpoint, body, headers=headers, method="POST"), timeout=2) as response:
                 self.next_stream += 1
                 handle = f"bark-{self.next_stream}"
                 self.streams[handle] = response.read()
-                return dict(status=response.status, http_version="HTTP/1.1", headers=[],
+                return dict(status=response.status, http_version="HTTP/1.1", headers=[["content-type", JSON_CONTENT_TYPE]],
                             stream=handle, trailers=[]), b""
         if method == "host.http.stream_read":
+            assert data["maximum_bytes"] == 64 * 1024
             handle = data["stream"]
             body = self.streams[handle]
             if body:
@@ -221,7 +239,7 @@ class Host:
         budget = 2000 if stage == "observation" else 5000
         context = dict(instance_id="test", generation=1, incarnation="fixture", stage=stage,
                        call_id=self.next_call, timeout_ms=budget, resource_stream=False, resource_scope_id="test")
-        write(plugin.stdin, dict(type="call", id=self.next_call, method=method, context=context), params or {}, payload)
+        write(plugin.stdin, dict(type="call", id=self.next_call, method=method), params or {}, payload, context=context)
         return self.next_call
 
     def finish(self, plugin, calls):
@@ -232,11 +250,12 @@ class Host:
             if kind == "resume":
                 write(plugin.stdin, dict(type="resumed", id=header["id"], epoch=header["epoch"]))
             elif kind == "callback":
+                assert header["parent_id"] in calls
                 result, body = self.callback(header["method"], data, body)
                 write(plugin.stdin, dict(type="result", id=header["id"]), result, body)
             elif kind in {"result", "error"}:
                 assert header["id"] in calls and header["id"] not in replies
-                replies[header["id"]] = header.get("error") or (json.loads(body) if body else data)
+                replies[header["id"]] = json.loads(body) if kind == "result" and body else data
             else:
                 assert kind in {"suspend", "callback_consumed"}
         return [replies[call] for call in calls]
@@ -245,17 +264,23 @@ class Host:
         call = self.begin(plugin, method, stage, params, payload)
         return self.finish(plugin, [call])[0]
 
-    def session(self, binary, **settings):
-        plugin = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def hello(self, pipe, settings, version=PROTOCOL_VERSION):
         contributes = {"maintenance": {"id": "cnxianyi.bark-alerts.maintenance",
                                        "version": 1, "stages": ["maintenance"]},
                        "observer": {"id": "cnxianyi.bark-alerts.observer",
                                     "version": 2, "stages": ["observation"]}}
-        hello = dict(protocol_version=7, artifact_sha256="0" * 64, plugin_id="cnxianyi.bark-alerts",
-                     instance_id="test", generation=1, incarnation="fixture", contributes=contributes)
-        write(plugin.stdin, dict(type="hello", handshake=hello),
-              dict(device_key="fixture-device", endpoint=self.endpoint, **settings))
-        assert read(plugin.stdout)[0]["type"] == "ready"
+        hello = dict(protocol_version=version, artifact_sha256="0" * 64, plugin_id="cnxianyi.bark-alerts",
+                     instance_id="test", generation=1, incarnation="fixture", contributes=contributes,
+                     configuration=dict(device_key="fixture-device", endpoint=self.endpoint, **settings))
+        write(pipe, dict(type="hello"), hello)
+
+    def session(self, binary, **settings):
+        plugin = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.hello(plugin.stdin, settings)
+        ready, _, _ = read(plugin.stdout)
+        observe = any(settings.get(k) for k in ("error_alerts", "protection_alerts", "protection_recovery_alerts"))
+        assert ready == dict(type="ready", protocol_version=PROTOCOL_VERSION, incarnation="fixture",
+                             call_budgets={"observation": 15_000} if observe else {})
         registered = self.call(plugin, "plugin.register", "registration")["contributes"]
         assert registered["maintenance"]["version"] == 1 and registered["observer"]["version"] == 2
         return plugin
@@ -274,6 +299,14 @@ def stop(plugin):
     assert plugin.wait(timeout=5) == 0
     plugin.stdin.close()
     plugin.stdout.close()
+
+
+def test_protocol_mismatch(binary, server):
+    # Send a well-formed v9 frame with an obsolete version in the handshake itself.
+    request = BytesIO()
+    Host(server).hello(request, {}, version=7)
+    result = subprocess.run([binary], input=request.getvalue(), capture_output=True, timeout=5)
+    assert result.returncode != 0 and not result.stdout and b"Handshake" in result.stderr
 
 
 def test_access_token_expiry(binary, server):
@@ -430,8 +463,14 @@ def test_daily_report(binary, server):
     end = now.astimezone(timezone(timedelta(hours=hours))).replace(hour=0, minute=0, second=0, microsecond=0)
     start = end - timedelta(days=1)
     day = start.date().isoformat()
-    host.members = [member(1), member(2), member(3, "error", "access_token_expired"),
+    host.members = [member(1), member(2, "rate_limited"), member(3, "error", "access_token_expired"),
                     member(4, "quota_exhausted"), member(5, "disabled")]
+    # CPR counts an account with a single blocked model group as available.
+    host.members[1]["provider"] = "antigravity"
+    host.members[1]["quota"]["windows"] = [
+        dict(key="model-weekly", accountWide=False, stale=False, limitReached=False,
+             groupDeniedUntil=(now + timedelta(hours=1)).isoformat()),
+    ]
     settings = dict(account_alerts=False, quota_alerts=False, daily_report=True, merge_notifications=True,
                     daily_report_utc_offset=offset, body_template="{provider} · {account_name}\\n{content}")
     plugin = host.session(binary, daily_report_time="23:59", **settings)
@@ -693,6 +732,7 @@ def main(binary):
         server.notices = []
         server.codes = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        test_protocol_mismatch(binary, server)
         host = Host(server)
         settings = dict(threshold=50, additional_thresholds="80", weekly_thresholds="70,90",
                         body_template=r"【{account_name}】\n{content}")

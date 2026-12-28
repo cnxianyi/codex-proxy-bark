@@ -1,6 +1,6 @@
 [package]
 name = "codex-proxy-bark"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.99.1"
 publish = false
@@ -8,7 +8,7 @@ license = "MIT"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "c394aa48e9cee5b2246928eeb7748fe2a14486cb", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "e110812fe1b6726459ce709ec11e7cb4f59c9643", features = ["io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
